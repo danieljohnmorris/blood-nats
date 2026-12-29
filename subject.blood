@@ -1,0 +1,85 @@
+namespace nats
+
+/// Validate a concrete NATS publish subject (UTF-8 permitted; no wildcards `*` or `>`, no empty tokens `a..b`, no ASCII whitespace/control bytes).
+pub fn validate_pub_subject(subject: str) fails { Error } {
+    validate_nats_token("subject", subject, MAX_SUBJECT_BYTES)?
+    let toks = subject.split(".")
+    for tok in toks {
+        if tok.is_empty() {
+            fail .InvalidSubject("publish subject contains empty token")
+        }
+        if tok.contains("*") || tok.contains(">") {
+            fail .InvalidSubject("publish subject must not contain wildcards")
+        }
+    }
+}
+
+/// Validate a NATS subscription subject pattern (UTF-8 permitted; allows `*` as a full token and `>` only as the final full token).
+pub fn validate_sub_subject(pattern: str) fails { Error } {
+    validate_nats_token("subscription subject", pattern, MAX_SUBJECT_BYTES)?
+    let toks = pattern.split(".")
+    let n = toks.len()
+    for i in 0..n {
+        let tok = toks[i]
+        if tok.is_empty() {
+            fail .InvalidSubject("subscription subject contains empty token")
+        }
+        if tok.contains("*") && tok != "*" {
+            fail .InvalidSubject("wildcard '*' must occupy an entire token")
+        }
+        if tok.contains(">") {
+            if tok != ">" || i + 1 != n {
+                fail .InvalidSubject("wildcard '>' may only appear as the final full token")
+            }
+        }
+    }
+}
+
+/// Validate an optional NATS queue group name (UTF-8 non-whitespace, no `*` or `>`).
+pub fn validate_queue_group(queue: str) fails { Error } {
+    validate_nats_token("queue group", queue, 256)?
+    if queue.contains("*") || queue.contains(">") {
+        fail .InvalidSubject("queue group must not contain wildcards")
+    }
+}
+
+/// Validate a JetStream stream or consumer resource name (printable ASCII without whitespace, dots, wildcards, or path separators).
+pub fn validate_js_resource_name(field: str, name: str) fails { Error } {
+    validate_nats_token(field, name, 256)?
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= 127 || b == 46 || b == 42 || b == 62 || b == 47 || b == 92 {
+            fail .InvalidSubject("$field contains prohibited JetStream character")
+        }
+    }
+}
+
+/// Match a concrete NATS publish `subject` against a subscription `pattern` (`*` and `>`).
+/// Returns `false` if either `pattern` or `subject` is syntactically invalid.
+pub fn match_subject(pattern: str, subject: str) -> bool {
+    let p_ok = try { validate_sub_subject(pattern)? }
+    if p_ok is .Err(_) { return false }
+    let s_ok = try { validate_pub_subject(subject)? }
+    if s_ok is .Err(_) { return false }
+
+    let p_toks = pattern.split(".")
+    let s_toks = subject.split(".")
+    let pi: u64 = 0
+    let si: u64 = 0
+    while pi < p_toks.len() {
+        let pt = p_toks[pi]
+        if pt == ">" {
+            // '>' matches one or more remaining tokens.
+            return si < s_toks.len()
+        }
+        if si >= s_toks.len() {
+            return false
+        }
+        if pt != "*" && pt != s_toks[si] {
+            return false
+        }
+        pi += 1
+        si += 1
+    }
+    si == s_toks.len()
+}

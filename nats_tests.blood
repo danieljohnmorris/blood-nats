@@ -1,0 +1,411 @@
+namespace nats
+
+priv fn make_connected_session(
+    opts: ConnectOpts = ConnectOpts {},
+    inbox_prefix: str = "_INBOX.sess_a1b2c3d4",
+    config: SessionConfig = SessionConfig {},
+    info_json: str = "{\"server_id\":\"S1\",\"version\":\"2.10.22\",\"headers\":true,\"max_payload\":1048576}",
+) -> ClientSession fails { Error } {
+    let s = ClientSession.new(opts, inbox_prefix, config)?
+    let info_line = "INFO $info_json\r\n"
+    s.feed_inbound(std.bytes.of_str(info_line).view_of())?
+    assert(s.next_event()? == .NeedOutput)
+    assert(s.state() == .HandshakeQueued)
+    let _out = s.take_outbound()
+    assert(s.state() == .AwaitHandshakeResponse)
+    s.feed_inbound(std.bytes.of_str("PONG\r\n").view_of())?
+    let ev = s.next_event()?
+    assert(ev is .Event(.Connected(_)))
+    s
+}
+
+test "subjects, UTF-8 interoperability, and JetStream resource validation" {
+    assert(match_subject("orders.*", "orders.created"))
+    assert(!match_subject("orders.*", "orders.us.created"))
+    assert(match_subject("orders.>", "orders.us.created"))
+    assert(!match_subject("orders.>", "orders"))
+    assert(match_subject("*.events.>", "billing.events.paid.v1"))
+    // UTF-8 NATS subjects are permitted per NATS Core spec.
+    assert(match_subject("café.*", "café.orders"))
+    assert(!match_subject("orders.a*b", "orders.axb"))
+    assert(!match_subject("orders.>.foo", "orders.bar.foo"))
+    assert(!match_subject("orders..created", "orders.created"))
+
+    let ok_stream = js_stream_info_subject("ORDERS")?
+    assert(ok_stream == "$$JS.API.STREAM.INFO.ORDERS")
+    let ok_cons = js_consumer_next_subject("ORDERS", "WORKERS")?
+    assert(ok_cons == "$$JS.API.CONSUMER.MSG.NEXT.ORDERS.WORKERS")
+
+    let bad_dot = try { js_stream_info_subject("A.B")? }
+    assert(bad_dot is .Err(.InvalidSubject(_)))
+    let bad_slash = try { js_stream_info_subject("A/B")? }
+    assert(bad_slash is .Err(.InvalidSubject(_)))
+    let bad_bslash = try { js_consumer_next_subject("A", "B\\C")? }
+    assert(bad_bslash is .Err(.InvalidSubject(_)))
+}
+
+test "headers codec strict framing, status codes, exact vs ci lookup, and 129 inbound limit" {
+    let empty_raw = encode_headers(Headers.new())?
+    assert(empty_raw.len() == 12)
+    let empty_parsed = parse_headers(empty_raw.view_of())?
+    assert(empty_parsed.is_empty())
+
+    let h = Headers.new()
+    h.append("X-Key", "upper")?
+    h.append("x-key", "lower")?
+    h.append("X-Key", "second")?
+    let wire = encode_headers(h)?
+    let parsed = parse_headers(wire.view_of())?
+    assert(parsed.len() == 3)
+    assert(parsed.get_exact("X-Key") == .Some("upper"))
+    assert(parsed.get_exact("x-key") == .Some("lower"))
+    assert(parsed.get_all_exact("X-Key").len() == 2)
+    assert(parsed.get("X-KEY") == .Some("upper"))
+    assert(parsed.get_all("x-key").len() == 3)
+
+    let nr = parse_headers(std.bytes.of_str("NATS/1.0 503 No Responders\r\n\r\n").view_of())?
+    assert(nr.is_no_responders())
+    let nr_short = parse_headers(std.bytes.of_str("NATS/1.0 503\r\n\r\n").view_of())?
+    assert(nr_short.is_no_responders())
+    let hb = parse_headers(std.bytes.of_str("NATS/1.0 100 Idle Heartbeat\r\nNats-Last-Consumer: 42\r\n\r\n").view_of())?
+    assert(hb.status_code == .Some(100u16))
+    assert(hb.get_exact("Nats-Last-Consumer") == .Some("42"))
+
+    let r_blank = try { parse_headers(std.bytes.of_str("NATS/1.0\r\n\r\nX-A: 1\r\n\r\n").view_of())? }
+    assert(r_blank is .Err(.ProtocolError(_)))
+    let r_ws_name = try { parse_headers(std.bytes.of_str("NATS/1.0\r\nX-A : 1\r\n\r\n").view_of())? }
+    assert(r_ws_name is .Err(.InvalidHeader(_)))
+
+    // Inbound parsing of 129 header entries must fail with InvalidHeader.
+    let raw_129 = std.bytes.Bytes.new()
+    raw_129.push_str("NATS/1.0\r\n")
+    for i in 0..129 {
+        raw_129.push_str("X-H: $i\r\n")
+    }
+    raw_129.push_str("\r\n")
+    let over_in = try { parse_headers(raw_129.view_of())? }
+    assert(over_in is .Err(.InvalidHeader(_)))
+
+    // Validated status setter.
+    let hs = Headers.new()
+    hs.set_status(408u16, .Some("Request Timeout"))?
+    assert(hs.status_code == .Some(408u16))
+    let bad_st = try { hs.set_status(99u16, .None)? }
+    assert(bad_st is .Err(.InvalidHeader(_)))
+}
+
+test "streaming parser 1-byte chunks, SID 0, HMSG hdr_len < 12, overflow, and monotonic clamp" {
+    let p = Parser.new(1024, min_buffer_for_payload(1024)?)?
+    let stream = std.bytes.Bytes.new()
+    stream.push_str("INFO {\"server_id\":\"S1\",\"headers\":true,\"max_payload\":512}\r\n")
+    stream.push_str("ping\r\n")
+    stream.push_str("PONG\r\n")
+    stream.push_str("+OK\r\n")
+    stream.push_str("-ERR 'Stale Connection'\r\n")
+    stream.push_str("MSG\tempty.subj\t1\t0\r\n\r\n")
+    stream.push_str("MSG café.bin 2 5\r\n")
+    stream.push_byte(0)
+    stream.push_byte(13)
+    stream.push_byte(10)
+    stream.push_byte(255)
+    stream.push_byte(1)
+    stream.push_str("\r\n")
+    stream.push_str("HMSG hdr.subj 3 24 29\r\nNATS/1.0\r\nX-Key: val\r\n\r\nhello\r\n")
+
+    let raw = stream.view_of()
+    let frames: Vec<ServerOp> = []
+    for i in 0..raw.len() {
+        p.feed([raw[i]])?
+        while true {
+            match p.next_frame()? {
+                .Some(op) => frames.push(op)
+                .None => break
+            }
+        }
+    }
+    p.finish_eof()?
+    assert(frames.len() == 8)
+    assert(frames[0] is .Info(_, _))
+    assert(frames[1] == .Ping)
+    assert(frames[2] == .Pong)
+
+    // SID 0 rejected immediately.
+    let p2 = Parser.new(1024, min_buffer_for_payload(1024)?)?
+    p2.feed(std.bytes.of_str("MSG a.b 0 1\r\nx\r\n").view_of())?
+    let sid0 = try { p2.next_frame()? }
+    assert(sid0 is .Err(.ProtocolError(_)))
+    assert(p2.is_failed())
+    p2.reset()
+
+    // HMSG with hdr_len < 12 rejected during control-line parse (before payload arrives).
+    p2.feed(std.bytes.of_str("HMSG a.b 1 8 10\r\n").view_of())?
+    let small_hdr = try { p2.next_frame()? }
+    assert(small_hdr is .Err(.ProtocolError(_)))
+    p2.reset()
+
+    // min_buffer_for_payload rejects u64.MAX overflow.
+    let ovf_buf = try { min_buffer_for_payload(std.u64.MAX)? }
+    assert(ovf_buf is .Err(.InvalidConfig(_)))
+
+    // clamp_max_payload is monotonically non-increasing.
+    let p3 = Parser.new(1024, min_buffer_for_payload(1024)?)?
+    p3.clamp_max_payload(512)?
+    assert(p3.effective_max_payload() == 512)
+    p3.clamp_max_payload(1024)?
+    assert(p3.effective_max_payload() == 512)
+}
+
+test "TLS parser isolation, credential-by-default TLS, premature PONG, and async INFO merge" {
+    // R2-M07 + R3-M03: credentials (including user-only) require TLS by default.
+    let user_opts = ConnectOpts { user: .Some("alice") }
+    let s_user = ClientSession.new(user_opts, "_INBOX.user_001")?
+    s_user.feed_inbound(std.bytes.of_str("INFO {\"server_id\":\"S1\",\"tls_required\":false,\"headers\":true,\"max_payload\":1048576}\r\n").view_of())?
+    assert(s_user.next_event()? is .Event(.TlsUpgradeRequired(_)))
+    // R3-M02: EOF during AwaitTlsUpgrade transitions cleanly to Closed.
+    s_user.mark_eof()
+    assert(s_user.next_event()? == .Closed)
+
+    // Full successful TLS upgrade flow -> Connected + negotiated payload cap preserved after TLS reset!
+    let cred_opts = ConnectOpts { auth_token: .Some("tok-secret-999") }
+    let s_cred = ClientSession.new(cred_opts, "_INBOX.cred_001")?
+    s_cred.feed_inbound(std.bytes.of_str("INFO {\"server_id\":\"S1\",\"tls_required\":true,\"headers\":true,\"max_payload\":32768}\r\n").view_of())?
+    assert(s_cred.next_event()? is .Event(.TlsUpgradeRequired(_)))
+    assert(s_cred.state() == .AwaitTlsUpgrade)
+    assert(s_cred.take_outbound().is_empty())
+
+    // R2-H01: feed_inbound is rejected while AwaitTlsUpgrade.
+    let mid_feed = try { s_cred.feed_inbound(std.bytes.of_str("PONG\r\n").view_of())? }
+    assert(mid_feed is .Err(.InvalidState(_)))
+
+    // Complete TLS upgrade -> HandshakeQueued -> reject feed_inbound before drain -> take_outbound -> PONG -> Connected!
+    s_cred.mark_tls_established()?
+    assert(s_cred.state() == .HandshakeQueued)
+    let early_feed = try { s_cred.feed_inbound(std.bytes.of_str("PONG\r\n").view_of())? }
+    assert(early_feed is .Err(.InvalidState(_)))
+    let _hs_bytes = s_cred.take_outbound()
+    assert(s_cred.state() == .AwaitHandshakeResponse)
+    s_cred.feed_inbound(std.bytes.of_str("PONG\r\n").view_of())?
+    assert(s_cred.next_event()? is .Event(.Connected(_)))
+    assert(s_cred.max_payload() == 32_768)
+
+    // R2-H01: residual plaintext trailing after TLS-requiring INFO is rejected and closes session.
+    let s_smuggle = ClientSession.new(cred_opts, "_INBOX.smuggle_001")?
+    s_smuggle.feed_inbound(std.bytes.of_str("INFO {\"server_id\":\"S1\",\"tls_required\":true,\"max_payload\":1048576}\r\nPONG\r\n").view_of())?
+    let smuggle_err = try { s_smuggle.next_event()? }
+    assert(smuggle_err is .Err(.ProtocolError(_)))
+    assert(s_smuggle.state() == .Closed)
+
+    // R3-H02: bytes trailing initial INFO (even without TLS) are rejected before handshake is drained.
+    let s_prem = ClientSession.new(ConnectOpts {}, "_INBOX.prem_001")?
+    s_prem.feed_inbound(std.bytes.of_str("INFO {\"server_id\":\"S1\",\"headers\":true,\"max_payload\":1048576}\r\nPONG\r\n").view_of())?
+    let prem_err = try { s_prem.next_event()? }
+    assert(prem_err is .Err(.ProtocolError(_)))
+    assert(s_prem.state() == .Closed)
+    // R2-M06: close() discards queued outbound bytes.
+    assert(s_prem.take_outbound().is_empty())
+
+    // R2-M01: partial async INFO preserves negotiated headers & max_payload.
+    let s_async = make_connected_session(
+        ConnectOpts {},
+        "_INBOX.async_001",
+        SessionConfig {},
+        "{\"server_id\":\"S1\",\"headers\":true,\"max_payload\":65536}",
+    )?
+    assert(s_async.headers_enabled())
+    assert(s_async.max_payload() == 65_536)
+    s_async.feed_inbound(std.bytes.of_str("INFO {\"server_name\":\"node-2\"}\r\n").view_of())?
+    assert(s_async.next_event()? is .Event(.InfoUpdated(_)))
+    assert(s_async.headers_enabled())
+    assert(s_async.max_payload() == 65_536)
+
+    // R2-M02: async INFO asserting tls_required: true on plaintext closes session with TlsRequired.
+    s_async.feed_inbound(std.bytes.of_str("INFO {\"tls_required\":true}\r\n").view_of())?
+    let tls_chg = try { s_async.next_event()? }
+    assert(tls_chg is .Err(.TlsRequired))
+    assert(s_async.state() == .Closed)
+}
+
+test "deferred UNSUB on full outbound, PollResult Yield, request ownership, and EOF drain" {
+    // R3-H01: expire_requests BEFORE draining the request batch under full outbound buffer
+    // MUST emit SUB before UNSUB (deferred_unsubs strictly after s.outbound)!
+    let small_out = SessionConfig {
+        max_payload: 1024
+        max_inbound_buffer: min_buffer_for_payload(1024)?
+        max_outbound_bytes: MAX_CONTROL_LINE_BYTES + 64
+    }
+    let s = make_connected_session(ConnectOpts {}, "_INBOX.exp_001", small_out)?
+    let req = s.request("svc.slow", [], .Some(1000))?
+
+    // R2-M03: generic unsubscribe refuses request-owned SID.
+    let bad_unsub = try { s.unsubscribe(req.sid, .Some(2))? }
+    assert(bad_unsub is .Err(.InvalidState(_)))
+
+    // Fill remaining outbound capacity to the exact byte (4160/4160: 70 + 3*1021 + 1027 = 4160).
+    let c1 = Vec.with_capacity<u8>(1002)
+    for _ in 0..1002 { c1.push(65) }
+    s.publish("fill.1", .None, c1.view_of())?
+    s.publish("fill.2", .None, c1.view_of())?
+    s.publish("fill.3", .None, c1.view_of())?
+    let c4 = Vec.with_capacity<u8>(1008)
+    for _ in 0..1008 { c4.push(65) }
+    s.publish("fill.4", .None, c4.view_of())?
+    assert(s.outbound_len() == 4160)
+
+    // R3-H03 / R4-M01: server PING at 100% full (0 bytes remaining) outbound queue does NOT abort!
+    s.feed_inbound(std.bytes.of_str("PING\r\n").view_of())?
+    assert(s.next_event()? == .NeedInput)
+    assert(s.state() == .Connected)
+    assert(s.pending_pong_count() == 1)
+    assert(s.has_pending_output())
+
+    // Expire the undrained request: outbound is 100% full, so UNSUB defers and MUST follow SUB on wire!
+    let expired = s.expire_requests(1000)
+    assert(expired.len() == 1)
+    assert(s.deferred_unsub_count() == 1)
+    let drained = s.take_outbound()
+    assert(s.deferred_unsub_count() == 0)
+    assert(s.pending_pong_count() == 0)
+    assert(!s.has_pending_output())
+    let db = std.bytes.Bytes.new()
+    db.push_bytes(drained.view_of())
+    let ds = db.to_str()?
+    assert(ds.starts_with("PONG\r\nSUB _INBOX.exp_001.1 1\r\n"))
+    assert(ds.ends_with("UNSUB 1\r\n"))
+
+    // R4-H01: undispatched request SID MUST NOT complete before take_outbound()!
+    let s_undisp = make_connected_session(ConnectOpts {}, "_INBOX.undisp_001")?
+    let h_u = s_undisp.request("svc.echo", [], .None)?
+    s_undisp.feed_inbound(std.bytes.of_str("MSG ${h_u.inbox} ${h_u.sid} 2\r\nok\r\n").view_of())?
+    let u_err = try { s_undisp.next_event()? }
+    assert(u_err is .Err(.ProtocolError(_)))
+    assert(s_undisp.state() == .Closed)
+
+    // R5-H01: complete buffered frame arriving BEFORE take_outbound() MUST still be rejected AFTER take_outbound()!
+    let s_buf = make_connected_session(ConnectOpts {}, "_INBOX.buf_001")?
+    let h_b = s_buf.request("svc.echo", [], .None)?
+    s_buf.feed_inbound(std.bytes.of_str("MSG ${h_b.inbox} ${h_b.sid} 2\r\nok\r\n").view_of())?
+    let _dispatched = s_buf.take_outbound()
+    let b_err = try { s_buf.next_event()? }
+    assert(b_err is .Err(.ProtocolError(_)))
+    assert(s_buf.state() == .Closed)
+
+    // R5-H01: fragmented frame whose control line began BEFORE take_outbound() MUST be rejected even if completed AFTER!
+    let s_frag = make_connected_session(ConnectOpts {}, "_INBOX.frag_001")?
+    let h_f = s_frag.request("svc.echo", [], .None)?
+    s_frag.feed_inbound(std.bytes.of_str("MSG ${h_f.inbox} ${h_f.sid} 2\r\n").view_of())?
+    let _dispatched_f = s_frag.take_outbound()
+    s_frag.feed_inbound(std.bytes.of_str("ok\r\n").view_of())?
+    let f_err = try { s_frag.next_event()? }
+    assert(f_err is .Err(.ProtocolError(_)))
+    assert(s_frag.state() == .Closed)
+
+    // Normal request -> Reply + NoResponders + retired SID discard + unknown future SID.
+    let s_rr = make_connected_session(ConnectOpts {}, "_INBOX.rr_001")?
+    let h_ok = s_rr.request("svc.echo", std.bytes.of_str("ping").view_of(), .None)?
+    let _ = s_rr.take_outbound()
+    s_rr.feed_inbound(std.bytes.of_str("MSG ${h_ok.inbox} ${h_ok.sid} 4\r\npong\r\n").view_of())?
+    let rr_ev = s_rr.next_event()?
+    if rr_ev is .Event(.Reply { request, message }) {
+        assert(request == h_ok)
+        assert(message.payload == std.bytes.of_str("pong"))
+    } else {
+        assert(false)
+    }
+    // Explicit SessionEvent.NoResponders delivery.
+    let h_nr = s_rr.request("svc.none", [], .None)?
+    let _ = s_rr.take_outbound()
+    s_rr.feed_inbound(std.bytes.of_str("HMSG ${h_nr.inbox} ${h_nr.sid} 30 30\r\nNATS/1.0 503 No Responders\r\n\r\n\r\n").view_of())?
+    assert(s_rr.next_event()? == .Event(.NoResponders(h_nr)))
+    // Late delivery to retired request SID is silently discarded.
+    s_rr.feed_inbound(std.bytes.of_str("MSG ${h_ok.inbox} ${h_ok.sid} 2\r\nhi\r\n").view_of())?
+    assert(s_rr.next_event()? == .NeedInput)
+    // Unknown future SID fails with ProtocolError (undispatched).
+    s_rr.feed_inbound(std.bytes.of_str("MSG other 999 2\r\nhi\r\n").view_of())?
+    let unk_sid = try { s_rr.next_event()? }
+    assert(unk_sid is .Err(.ProtocolError(_)))
+
+    // R4-M03: new application operations rejected after mark_eof().
+    let s_eof_op = make_connected_session(ConnectOpts {}, "_INBOX.eofop_001")?
+    s_eof_op.mark_eof()
+    let eof_pub = try { s_eof_op.publish("a.b", .None, [])? }
+    assert(eof_pub is .Err(.InvalidState(_)))
+
+    // R4-M01: 64 pending PONGs hit NeedOutput without closing session, then resume after drain.
+    let s_pong = make_connected_session(ConnectOpts {}, "_INBOX.pong_001")?
+    let pings = std.bytes.Bytes.new()
+    for _ in 0..65 { pings.push_str("PING\r\n") }
+    s_pong.feed_inbound(pings.view_of())?
+    assert(s_pong.next_event()? == .NeedOutput)
+    assert(s_pong.pending_pong_count() == MAX_PENDING_PONGS)
+    assert(s_pong.state() == .Connected)
+    let _pongs = s_pong.take_outbound()
+    assert(s_pong.pending_pong_count() == 0)
+    assert(s_pong.next_event()? == .NeedInput)
+    assert(s_pong.pending_pong_count() == 1)
+
+    // R3-M05: recoverable vs fatal -ERR classification.
+    let s_rec = make_connected_session(ConnectOpts {}, "_INBOX.rec_001")?
+    s_rec.feed_inbound(std.bytes.of_str("-ERR 'Permissions Violation for Publish to \"secret\"'\r\n").view_of())?
+    let rec_ev = s_rec.next_event()?
+    if rec_ev is .Event(.ServerError { message: _, fatal }) {
+        assert(!fatal)
+    } else {
+        assert(false)
+    }
+    assert(s_rec.state() == .Connected)
+
+    // R2-H04: 128 internal +OK frames followed by MSG returns Yield (NOT NeedInput!), then Event.
+    let s_yield = make_connected_session(ConnectOpts {}, "_INBOX.yield_001")?
+    let sub_id = s_yield.subscribe("work.>")?
+    let _ = s_yield.take_outbound()
+    let burst = std.bytes.Bytes.new()
+    for _ in 0..128 {
+        burst.push_str("+OK\r\n")
+    }
+    burst.push_str("MSG work.1 $sub_id 2\r\nok\r\n")
+    s_yield.feed_inbound(burst.view_of())?
+    assert(s_yield.next_event()? == .Yield)
+    assert(s_yield.next_event()? is .Event(.Message(_)))
+    assert(s_yield.next_event()? == .NeedInput)
+
+    // R2-M09: complete buffered frame followed by mark_eof() drains cleanly before Closed.
+    s_yield.feed_inbound(std.bytes.of_str("MSG work.2 $sub_id 2\r\nhi\r\n").view_of())?
+    s_yield.mark_eof()
+    assert(s_yield.next_event()? is .Event(.Message(_)))
+    assert(s_yield.next_event()? == .Closed)
+
+    // R2-M05: fatal server error like 'Slow Consumer' closes session.
+    let s_err = make_connected_session(ConnectOpts {}, "_INBOX.err_001")?
+    s_err.feed_inbound(std.bytes.of_str("-ERR 'Slow Consumer'\r\n").view_of())?
+    let se = s_err.next_event()?
+    if se is .Event(.ServerError { message: _, fatal }) {
+        assert(fatal)
+    } else {
+        assert(false)
+    }
+    assert(s_err.state() == .Closed)
+}
+
+test "JetStream PubAck validation, error precedence, and consumer acks" {
+    let ack = parse_pub_ack(std.bytes.of_str("{\"stream\":\"ORDERS\",\"seq\":42,\"domain\":\"prod\",\"duplicate\":true}").view_of())?
+    assert(ack.stream == "ORDERS")
+    assert(ack.seq == 42)
+    assert(ack.domain == "prod")
+    assert(ack.duplicate)
+
+    // Error envelope takes precedence even if stream/seq are also present.
+    let err_env = try {
+        parse_pub_ack(std.bytes.of_str("{\"stream\":\"ORDERS\",\"seq\":1,\"error\":{\"code\":404,\"err_code\":10059,\"description\":\"stream not found\"}}").view_of())?
+    }
+    assert(err_env is .Err(.JetStreamError { code: 404, err_code: 10059, description: _ }))
+
+    let empty_obj = try { parse_pub_ack(std.bytes.of_str("{}").view_of())? }
+    assert(empty_obj is .Err(.ProtocolError(_)))
+    let zero_seq = try { parse_pub_ack(std.bytes.of_str("{\"stream\":\"ORDERS\",\"seq\":0}").view_of())? }
+    assert(zero_seq is .Err(.ProtocolError(_)))
+
+    assert(JsAck.Ack.as_bytes() == std.bytes.of_str("+ACK"))
+    assert(JsAck.Nak.as_bytes() == std.bytes.of_str("-NAK"))
+    assert(JsAck.InProgress.as_bytes() == std.bytes.of_str("+WPI"))
+    assert(JsAck.Term.as_bytes() == std.bytes.of_str("+TERM"))
+}

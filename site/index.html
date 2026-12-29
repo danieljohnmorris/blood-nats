@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>blood-nats — Pure-Blood Sans-I/O NATS Core &amp; JetStream Client</title>
+  <meta name="description" content="Pure-Blood, caps: [], zero-FFI sans-I/O NATS Core & JetStream protocol engine: streaming parser, strict NATS/1.0 headers, TLS-gated handshake, transactional request-reply, and JetStream PubAck.">
+  <meta name="theme-color" content="#090909">
+  <link rel="icon" href="drop.svg" type="image/svg+xml">
+  <meta property="og:title" content="blood-nats">
+  <meta property="og:description" content="Pure-Blood, caps: [], zero-FFI sans-I/O NATS Core & JetStream protocol engine for Blood v0.0.26.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Newsreader:opsz,wght@6..72,500;6..72,600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <svg width="0" height="0" class="ink-defs" aria-hidden="true">
+    <filter id="bs-stamp-ink" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="7" result="n"></feTurbulence>
+      <feDisplacementMap in="SourceGraphic" in2="n" scale="2.6" xChannelSelector="R" yChannelSelector="G"></feDisplacementMap>
+    </filter>
+  </svg>
+  <div class="stack-bar">
+    <div class="stack-bar-inner">
+      <span class="stack-brand" aria-hidden="true"><span class="stack-dot"></span></span>
+      <nav class="stack-links">
+        <a href="https://danieljohnmorris.github.io/blood-jobs/">blood-jobs</a> <a href="https://danieljohnmorris.github.io/valve/">valve</a> <a href="https://danieljohnmorris.github.io/blood-s3/">blood-s3</a> <a href="https://danieljohnmorris.github.io/blood-mw/">blood-mw</a> <a href="https://danieljohnmorris.github.io/blood-nats/" class="active">blood-nats</a> <a href="https://blood.so">blood.so</a> <a href="https://blood-lang.org">blood-lang.org</a>
+      </nav>
+    </div>
+  </div>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="logo" href="index.html"><span>blood-nats</span><span class="logo-ver">main</span></a>
+      <nav class="nav-links">
+        <a href="index.html" class="current">Overview</a>
+        <a href="#quickstart">Quickstart</a>
+        <a href="#guarantees">Guarantees</a>
+        <a href="https://github.com/danieljohnmorris/blood-nats" class="nav-cta">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <h1>NATS Core &amp; JetStream, <span class="ink-stamp">sans-I/O</span>.</h1>
+          <p class="lead">Pure-Blood, <code>caps: []</code>, zero-FFI wire protocol engine for Blood apps: <strong>stateful 1-byte streaming parser, strict <code>NATS/1.0</code> headers, TLS-gated handshake, transactional request-reply with cancellation &amp; deadlines, and validated JetStream <code>PubAck</code></strong>.</p>
+          <div class="hero-actions">
+            <div class="install-cmd">
+              <span>$ blood pkg add github:danieljohnmorris/blood-nats</span>
+              <button type="button" data-copy="blood pkg add github:danieljohnmorris/blood-nats">Copy</button>
+            </div>
+            <a class="btn-secondary" href="https://github.com/danieljohnmorris/blood-nats">View source</a>
+          </div>
+        </div>
+        <ul class="ledger">
+          <li><span class="ledger-key">Capabilities</span><span class="ledger-val"><strong><code>caps: []</code></strong> · deterministic sans-I/O state machine, zero C/CRT FFI</span></li>
+          <li><span class="ledger-key">Protocol</span><span class="ledger-val"><strong>NATS Core + JetStream</strong> · <code>INFO</code>/<code>CONNECT</code>, <code>PUB</code>/<code>HPUB</code>, <code>SUB</code>/<code>UNSUB</code>, <code>MSG</code>/<code>HMSG</code>, <code>503 No Responders</code></span></li>
+          <li><span class="ledger-key">Safety</span><span class="ledger-val"><strong>TLS-gated credentials</strong> · caller-isolated inboxes · bounded queues &amp; transactional requests</span></li>
+          <li><span class="ledger-key">Verification</span><span class="ledger-val"><strong>Linux + macOS CI</strong> · <code>0 lint findings</code> · 6/6 scrubbed release tests</span></li>
+        </ul>
+      </div>
+    </section>
+
+    <div class="container">
+      <h2 id="quickstart">Quickstart</h2>
+      <div class="code-tabs">
+        <div class="tab-bar" role="tablist">
+          <button class="tab-btn" role="tab" aria-selected="true" data-tab="session">TLS-Gated Session</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="request">Request-Reply</button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="jetstream">JetStream PubAck</button>
+        </div>
+        <div class="tab-panel active" data-panel="session">
+<pre>let opts = nats.ConnectOpts { name: &quot;order-worker&quot;, headers: true, no_responders: true }
+let session = nats.ClientSession.new(opts, &quot;_INBOX.9f4c2a8b7e1d4c3a&quot;)?
+
+session.feed_inbound(socket_bytes)?
+while true {
+    match session.next_event()? {
+        .Event(.TlsUpgradeRequired(_)) =&gt; { /* upgrade TLS */ session.mark_tls_established()? }
+        .Event(.Connected(_)) =&gt; { /* CONNECT + PING drained -&gt; PONG confirmed */ }
+        .Event(.Message(m)) =&gt; { /* active subscription delivery */ }
+        .Yield =&gt; continue
+        .NeedInput | .Closed =&gt; break
+        _ =&gt; {}
+    }
+}</pre>
+        </div>
+        <div class="tab-panel" data-panel="request">
+<pre>let req = session.request(&quot;orders.validate&quot;, payload, .Some(now_ms + 5000))?
+let out = session.take_outbound() // SUB -&gt; UNSUB 1 -&gt; PUB queued atomically
+
+// Caller-driven deadline expiration or explicit cancellation:
+let expired = session.expire_requests(now_ms + 6000)
+// or: session.cancel_request(req)?</pre>
+        </div>
+        <div class="tab-panel" data-panel="jetstream">
+<pre>let ack = nats.parse_pub_ack(reply.payload.view_of())?
+// Validates non-empty stream, seq &gt;= 1, and rejects JetStream error envelopes
+
+let ack_subj = nats.js_stream_info_subject(&quot;ORDERS&quot;)?
+let pull_subj = nats.js_consumer_next_subject(&quot;ORDERS&quot;, &quot;WORKERS&quot;)?
+let ack_wire = nats.JsAck.Ack.as_bytes() // +ACK (-NAK, +WPI, +TERM)</pre>
+        </div>
+      </div>
+
+      <h2 id="guarantees">Guarantees</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Guarantee</th><th>Implementation</th><th>Status</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><strong>TLS-Gated Credentials</strong></td><td>Withholds <code>CONNECT</code> in <code>AwaitTlsUpgrade</code> until host calls <code>mark_tls_established()</code></td><td><span class="badge-ok">Tested</span></td></tr>
+            <tr><td><strong>Transactional Requests</strong></td><td>Validates &amp; encodes <code>SUB</code>/<code>UNSUB</code>/<code>PUB</code> before mutating SIDs, maps, or outbound buffer</td><td><span class="badge-ok">Tested</span></td></tr>
+            <tr><td><strong>Strict Incremental Parser</strong></td><td>1-byte chunk safe without reparsing control lines; rejects bare CR/LF and poisons on framing error</td><td><span class="badge-ok">Tested</span></td></tr>
+            <tr><td><strong>JetStream Integrity</strong></td><td>Parses structured <code>JsApiError</code> envelopes; rejects empty stream, zero sequence, or oversized JSON</td><td><span class="badge-ok">Tested</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout">
+        <strong>Reproduce locally:</strong> <code>blood check --all-errors &amp;&amp; blood lint &amp;&amp; blood test &amp;&amp; BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --release</code> on Blood <code>v0.0.26</code>.
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div><strong>blood-nats</strong> · Pure Blood v0.0.26 · MIT License · Copyright &copy; 2026 Daniel John Morris</div>
+      <div class="footer-stack"><a href="https://danieljohnmorris.github.io/blood-jobs/">blood-jobs</a> <a href="https://danieljohnmorris.github.io/valve/">valve</a> <a href="https://danieljohnmorris.github.io/blood-s3/">blood-s3</a> <a href="https://danieljohnmorris.github.io/blood-mw/">blood-mw</a> <a href="https://danieljohnmorris.github.io/blood-nats/">blood-nats</a> <a href="https://blood.so">blood.so</a></div>
+    </div>
+  </footer>
+  <script src="app.js"></script>
+</body>
+</html>

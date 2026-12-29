@@ -1,0 +1,345 @@
+namespace nats
+
+/// A single NATS header key/value entry (redacted `Show` omits raw value contents).
+@derive(Eq)
+pub struct HeaderEntry {
+    pub name: str,
+    pub value: str,
+}
+
+impl std.Show for HeaderEntry {
+    fn show(h: HeaderEntry, mut out: str) {
+        out.push("HeaderEntry { name: \"${sanitize_diagnostic(h.name, 64)}\", value_len: ${h.value.len()} }")
+    }
+}
+
+/// NATS `NATS/1.0` message headers (supports optional status code/description such as `503 No Responders`
+/// and `100 Idle Heartbeat`, plus ordered multi-valued key/value headers).
+@derive(Eq)
+pub struct Headers {
+    pub status_code: Option<u16>,
+    pub status_description: Option<str>,
+    priv entries: Vec<HeaderEntry>,
+}
+
+impl std.Show for Headers {
+    fn show(h: Headers, mut out: str) {
+        out.push("Headers { status: ${h.status_code}, count: ${h.entries.len()} }")
+    }
+}
+
+pub fn Headers.new() -> Headers {
+    Headers {
+        status_code: .None
+        status_description: .None
+        entries: []
+    }
+}
+
+pub fn Headers.len(h: Headers) -> u64 {
+    h.entries.len()
+}
+
+pub fn Headers.is_empty(h: Headers) -> bool {
+    h.entries.is_empty() && h.status_code is .None && h.status_description is .None
+}
+
+pub fn Headers.entries_view(h: Headers) -> [HeaderEntry] {
+    h.entries.view_of()
+}
+
+/// Set a validated NATS status code (`100..=999`) and optional description.
+pub fn Headers.set_status(mut h: Headers, code: u16, description: Option<str> = .None) fails { Error } {
+    if code < 100u16 || code > 999u16 {
+        fail .InvalidHeader("NATS status code must be 100..=999")
+    }
+    if description is .Some(desc) {
+        validate_header_value(desc)?
+        h.status_description = if desc.is_empty() { .None } else { .Some(desc.clone()) }
+    } else {
+        h.status_description = .None
+    }
+    h.status_code = .Some(code)
+}
+
+priv fn validate_header_name(name: str) fails { Error } {
+    if name.is_empty() || name.len() > 128 {
+        fail .InvalidHeader("header name must be 1..=128 bytes")
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b <= 32 || b >= 127 || b == 58 {
+            fail .InvalidHeader("invalid NATS header name")
+        }
+    }
+}
+
+priv fn validate_header_value(value: str) fails { Error } {
+    if value.len() > 4096 {
+        fail .InvalidHeader("header value exceeds 4096 bytes")
+    }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if (b < 32 && b != 9) || b == 127 {
+            fail .InvalidHeader("header value must not contain CR, LF, NUL, or control characters")
+        }
+    }
+}
+
+priv fn validate_header_value_bytes(raw: [u8], from: u64, to: u64) fails { Error } {
+    if to - from > 4096 {
+        fail .InvalidHeader("header value exceeds 4096 bytes")
+    }
+    for i in from..to {
+        let b = raw[i]
+        if (b < 32 && b != 9) || b == 127 {
+            fail .InvalidHeader("header value must not contain CR, LF, NUL, or control characters")
+        }
+    }
+}
+
+/// Append a validated header entry. Note: on decode, optional leading/trailing ASCII SP/HTAB
+/// around field values is normalized per HTTP/NATS header conventions.
+pub fn Headers.append(mut h: Headers, name: str, value: str) fails { Error } {
+    validate_header_name(name)?
+    validate_header_value(value)?
+    if h.entries.len() >= MAX_HEADERS {
+        fail .InvalidHeader("header count exceeds MAX_HEADERS")
+    }
+    h.entries.push(HeaderEntry { name: name.clone(), value: value.clone() })
+}
+
+/// Look up the first header value matching `name` (exact case-sensitive match).
+pub fn Headers.get_exact(h: Headers, name: str) -> Option<str> {
+    for e in h.entries {
+        if e.name == name {
+            return .Some(e.value.clone())
+        }
+    }
+    .None
+}
+
+/// Return all header values matching `name` (exact case-sensitive match), preserving order.
+pub fn Headers.get_all_exact(h: Headers, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in h.entries {
+        if e.name == name {
+            out.push(e.value.clone())
+        }
+    }
+    out
+}
+
+/// Look up the first header value matching `name` (case-insensitive convenience lookup).
+pub fn Headers.get(h: Headers, name: str) -> Option<str> {
+    let low = to_ascii_lower(name)
+    for e in h.entries {
+        if to_ascii_lower(e.name) == low {
+            return .Some(e.value.clone())
+        }
+    }
+    .None
+}
+
+/// Return all header values matching `name` (case-insensitive convenience lookup), preserving order.
+pub fn Headers.get_all(h: Headers, name: str) -> Vec<str> {
+    let low = to_ascii_lower(name)
+    let out: Vec<str> = []
+    for e in h.entries {
+        if to_ascii_lower(e.name) == low {
+            out.push(e.value.clone())
+        }
+    }
+    out
+}
+
+/// Returns `true` if this header block carries status `503`.
+/// Note: `ClientSession` additionally requires an empty payload and negotiated `no_responders`
+/// before classifying a reply as `SessionEvent.NoResponders`.
+pub fn Headers.is_no_responders(h: Headers) -> bool {
+    h.status_code == .Some(503u16)
+}
+
+/// Encode `Headers` into a wire-format `NATS/1.0\r\n...\r\n\r\n` byte buffer.
+pub fn encode_headers(h: Headers) -> std.bytes.Bytes fails { Error } {
+    if h.entries.len() > MAX_HEADERS {
+        fail .InvalidHeader("header count exceeds MAX_HEADERS")
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("NATS/1.0")
+    if h.status_code is .Some(code) {
+        if code < 100u16 || code > 999u16 {
+            fail .InvalidHeader("NATS status code must be 100..=999")
+        }
+        out.push_str(" $code")
+        if h.status_description is .Some(desc) {
+            validate_header_value(desc)?
+            if !desc.is_empty() {
+                out.push_byte(32)
+                out.push_str(desc)
+            }
+        }
+    } else if h.status_description is .Some(_) {
+        fail .InvalidHeader("status description requires status code")
+    }
+    out.push_str("\r\n")
+    for e in h.entries {
+        validate_header_name(e.name)?
+        validate_header_value(e.value)?
+        out.push_str(e.name)
+        out.push_str(": ")
+        out.push_str(e.value)
+        out.push_str("\r\n")
+        if out.len() > MAX_HEADER_BLOCK_BYTES - 2 {
+            fail .InvalidHeader("encoded header block exceeds MAX_HEADER_BLOCK_BYTES")
+        }
+    }
+    out.push_str("\r\n")
+    if out.len() > MAX_HEADER_BLOCK_BYTES {
+        fail .InvalidHeader("encoded header block exceeds MAX_HEADER_BLOCK_BYTES")
+    }
+    out
+}
+
+priv fn bytes_slice_to_str(raw: [u8], from: u64, to: u64) -> str fails { Error } {
+    let b = std.bytes.Bytes.with_capacity(to - from)
+    for i in from..to {
+        b.push_byte(raw[i])
+    }
+    b.to_str() catch { _ => fail .ProtocolError("NATS header block is not valid UTF-8") }
+}
+
+/// Find the next `\r\n` starting at `start`, rejecting bare `\r` or bare `\n`.
+priv fn find_header_eol(raw: [u8], start: u64, end: u64) -> u64 fails { Error } {
+    let i = start
+    while i < end {
+        let b = raw[i]
+        if b == 10 {
+            fail .ProtocolError("bare LF in NATS header block")
+        }
+        if b == 13 {
+            if i + 1 < end && raw[i + 1] == 10 {
+                return i
+            }
+            fail .ProtocolError("bare CR in NATS header block")
+        }
+        i += 1
+    }
+    fail .ProtocolError("unterminated line in NATS header block")
+}
+
+/// Parse a `NATS/1.0\r\n...\r\n\r\n` header block from raw bytes with strict framing and size bounds.
+pub fn parse_headers(raw: [u8]) -> Headers fails { Error } {
+    let n = raw.len()
+    if n < MIN_HEADER_BLOCK_BYTES {
+        fail .ProtocolError("NATS header block too short")
+    }
+    if n > MAX_HEADER_BLOCK_BYTES {
+        fail .InvalidHeader("NATS header block exceeds MAX_HEADER_BLOCK_BYTES")
+    }
+    if raw[n - 4] != 13 || raw[n - 3] != 10 || raw[n - 2] != 13 || raw[n - 1] != 10 {
+        fail .ProtocolError("malformed NATS/1.0 header block terminator")
+    }
+
+    // Verify exact "NATS/1.0" prefix on raw bytes before any UTF-8 conversion.
+    if raw[0] != 78 || raw[1] != 65 || raw[2] != 84 || raw[3] != 83 ||
+       raw[4] != 47 || raw[5] != 49 || raw[6] != 46 || raw[7] != 48 {
+        fail .ProtocolError("invalid NATS/1.0 header prefix")
+    }
+
+    let body_end = n - 2
+    let first_eol = find_header_eol(raw, 0, body_end)?
+    let h = Headers.new()
+
+    // Parse optional status code and description on bytes (avoids UTF-8 boundary slicing).
+    if first_eol > 8 {
+        if raw[8] != 32 {
+            fail .ProtocolError("expected space after NATS/1.0")
+        }
+        let p: u64 = 9
+        while p < first_eol && raw[p] == 32 {
+            p += 1
+        }
+        if first_eol - p < 3 {
+            fail .ProtocolError("invalid NATS status code length")
+        }
+        let d0 = raw[p]
+        let d1 = raw[p + 1]
+        let d2 = raw[p + 2]
+        if d0 < 48 || d0 > 57 || d1 < 48 || d1 > 57 || d2 < 48 || d2 > 57 {
+            fail .ProtocolError("invalid ASCII digit in NATS status code")
+        }
+        let code = (d0 - 48).to_u16() * 100u16 + (d1 - 48).to_u16() * 10u16 + (d2 - 48).to_u16()
+        if code < 100u16 || code > 999u16 {
+            fail .ProtocolError("NATS status code out of range")
+        }
+        h.status_code = .Some(code)
+
+        let after_code = p + 3
+        if after_code < first_eol {
+            if raw[after_code] != 32 {
+                fail .ProtocolError("expected space after NATS status code")
+            }
+            let d_start = after_code + 1
+            while d_start < first_eol && (raw[d_start] == 32 || raw[d_start] == 9) {
+                d_start += 1
+            }
+            let d_end = first_eol
+            while d_end > d_start && (raw[d_end - 1] == 32 || raw[d_end - 1] == 9) {
+                d_end -= 1
+            }
+            validate_header_value_bytes(raw, d_start, d_end)?
+            if d_end > d_start {
+                let desc = bytes_slice_to_str(raw, d_start, d_end)?
+                h.status_description = .Some(desc)
+            }
+        }
+    }
+
+    // Parse key: value lines incrementally; reject interior empty lines and whitespace before ':'.
+    let cursor = first_eol + 2
+    while cursor < body_end {
+        let eol = find_header_eol(raw, cursor, body_end)?
+        if eol == cursor {
+            fail .ProtocolError("unexpected interior blank line in NATS header block")
+        }
+        if h.entries.len() >= MAX_HEADERS {
+            fail .InvalidHeader("header count exceeds MAX_HEADERS")
+        }
+        let colon: Option<u64> = .None
+        for j in cursor..eol {
+            if raw[j] == 58 {
+                colon = .Some(j)
+                break
+            }
+        }
+        let .Some(ci) = colon else { fail .ProtocolError("missing ':' in NATS header line") }
+        if ci == cursor {
+            fail .InvalidHeader("empty NATS header name")
+        }
+        if ci - cursor > 128 {
+            fail .InvalidHeader("header name must be 1..=128 bytes")
+        }
+        for j in cursor..ci {
+            let b = raw[j]
+            if b <= 32 || b >= 127 || b == 58 {
+                fail .InvalidHeader("invalid character in NATS header name")
+            }
+        }
+        let name = bytes_slice_to_str(raw, cursor, ci)?
+
+        let v_start = ci + 1
+        while v_start < eol && (raw[v_start] == 32 || raw[v_start] == 9) {
+            v_start += 1
+        }
+        let v_end = eol
+        while v_end > v_start && (raw[v_end - 1] == 32 || raw[v_end - 1] == 9) {
+            v_end -= 1
+        }
+        validate_header_value_bytes(raw, v_start, v_end)?
+        let val = bytes_slice_to_str(raw, v_start, v_end)?
+        h.entries.push(HeaderEntry { name: name, value: val })
+        cursor = eol + 2
+    }
+    h
+}

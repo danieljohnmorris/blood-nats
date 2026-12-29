@@ -1,0 +1,6 @@
+namespace nats
+
+/// `blood-nats` (`namespace nats`) — Pure-Blood, zero-capability (`caps: []`), zero-FFI
+/// sans-I/O NATS Core & JetStream wire protocol engine, streaming parser, `NATS/1.0` header
+/// codec, subject matcher, and request-reply session state machine for Blood v0.0.26.
+pub const VERSION: str = "0.1.0"

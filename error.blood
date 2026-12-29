@@ -1,0 +1,163 @@
+namespace nats
+
+/// Maximum NATS subject length in bytes.
+pub const MAX_SUBJECT_BYTES: u64 = 1024
+/// Maximum NATS control line length in bytes (excluding terminating `\r\n`).
+pub const MAX_CONTROL_LINE_BYTES: u64 = 4096
+/// Default maximum NATS message payload size (1 MiB).
+pub const DEFAULT_MAX_PAYLOAD_BYTES: u64 = 1_048_576
+/// Hard ceiling on configurable/server-advertised `max_payload` (64 MiB).
+pub const HARD_MAX_PAYLOAD_BYTES: u64 = 67_108_864
+/// Default maximum buffered unread bytes in the streaming parser (2 MiB, >= 1 MiB payload + control framing).
+pub const DEFAULT_MAX_BUFFER_BYTES: u64 = 2_097_152
+/// Maximum headers per `NATS/1.0` header block.
+pub const MAX_HEADERS: u64 = 128
+/// Maximum raw byte size of a `NATS/1.0` header block (64 KiB).
+pub const MAX_HEADER_BLOCK_BYTES: u64 = 65_536
+/// Minimum raw byte size of a valid `NATS/1.0` header block (`"NATS/1.0\r\n\r\n"`).
+pub const MIN_HEADER_BLOCK_BYTES: u64 = 12
+/// Maximum JSON size accepted by `parse_pub_ack` (16 KiB).
+pub const MAX_PUBACK_BYTES: u64 = 16_384
+/// Default maximum queued outbound bytes in `ClientSession` (4 MiB).
+pub const DEFAULT_MAX_OUTBOUND_BYTES: u64 = 4_194_304
+/// Default maximum concurrent active subscriptions in `ClientSession`.
+pub const DEFAULT_MAX_SUBSCRIPTIONS: u64 = 1024
+/// Default maximum concurrent pending requests in `ClientSession`.
+pub const DEFAULT_MAX_PENDING_REQUESTS: u64 = 1024
+/// Maximum internal control frames (`PING`/`+OK`/retired SID discards) processed before yielding.
+pub const MAX_INTERNAL_STEPS_PER_CALL: u64 = 128
+
+/// Uniform error type for `blood-nats` (sanitized structural `Show` for safe logging).
+@derive(Eq)
+pub enum Error {
+    InvalidSubject(str),
+    InvalidHeader(str),
+    InvalidConfig(str),
+    InvalidState(str),
+    ProtocolError(str),
+    PayloadTooLarge { size: u64, max: u64 },
+    BufferOverflow(u64),
+    OutboundFull { needed: u64, max: u64 },
+    LimitExceeded(str),
+    ServerError(str),
+    JetStreamError { code: u64, err_code: u64, description: str },
+    TruncatedFrame,
+    TlsRequired,
+    NoResponders,
+    UnknownSid(u64),
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut out: str) {
+        match e {
+            .InvalidSubject(m) => out.push("InvalidSubject(${sanitize_diagnostic(m, 128)})")
+            .InvalidHeader(m) => out.push("InvalidHeader(${sanitize_diagnostic(m, 128)})")
+            .InvalidConfig(m) => out.push("InvalidConfig(${sanitize_diagnostic(m, 128)})")
+            .InvalidState(m) => out.push("InvalidState(${sanitize_diagnostic(m, 128)})")
+            .ProtocolError(m) => out.push("ProtocolError(${sanitize_diagnostic(m, 128)})")
+            .PayloadTooLarge { size, max } => out.push("PayloadTooLarge { size: $size, max: $max }")
+            .BufferOverflow(max) => out.push("BufferOverflow($max)")
+            .OutboundFull { needed, max } => out.push("OutboundFull { needed: $needed, max: $max }")
+            .LimitExceeded(m) => out.push("LimitExceeded(${sanitize_diagnostic(m, 128)})")
+            .ServerError(_) => out.push("ServerError(<redacted>)")
+            .JetStreamError { code, err_code, description: _ } => {
+                out.push("JetStreamError { code: $code, err_code: $err_code }")
+            }
+            .TruncatedFrame => out.push("TruncatedFrame")
+            .TlsRequired => out.push("TlsRequired")
+            .NoResponders => out.push("NoResponders")
+            .UnknownSid(sid) => out.push("UnknownSid($sid)")
+        }
+    }
+}
+
+/// Sanitize untrusted diagnostic text for logs: keep safe printable ASCII only,
+/// replace control/quote/non-ASCII bytes with `?`, and truncate to `max_len`.
+/// Note: sanitization prevents log injection; it does not redact printable secrets.
+pub fn sanitize_diagnostic(raw: str, max_len: u64) -> str {
+    let limit = if raw.len() < max_len { raw.len() } else { max_len }
+    let out = std.bytes.Bytes.with_capacity(limit)
+    for i in 0..limit {
+        let b = raw.byte(i)
+        if b >= 32 && b < 127 && b != 92 && b != 34 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(63)
+        }
+    }
+    let r = try { out.to_str()? }
+    match r {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+/// Strict, overflow-checked unsigned 64-bit ASCII decimal parser (no whitespace, no raw input echo).
+pub fn parse_u64_exact(raw: str) -> u64 fails { Error } {
+    if raw.is_empty() {
+        fail .ProtocolError("expected unsigned integer, got empty string")
+    }
+    let val: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 48 || b > 57 {
+            fail .ProtocolError("invalid decimal digit in unsigned integer")
+        }
+        let d = (b - 48).to_u64()
+        if val > (std.u64.MAX - d) / 10 {
+            fail .ProtocolError("unsigned 64-bit integer overflow")
+        }
+        val = val * 10 + d
+    }
+    val
+}
+
+/// Validate a non-empty NATS protocol token (valid UTF-8 without ASCII whitespace or control chars).
+/// Permits UTF-8 subjects per NATS Core specification while blocking SP, HTAB, CR, LF, NUL, and DEL.
+priv fn validate_nats_token(field: str, value: str, max_len: u64) fails { Error } {
+    if value.is_empty() || value.len() > max_len {
+        fail .InvalidSubject("$field length out of range 1..=$max_len")
+    }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b <= 32 || b == 127 {
+            fail .InvalidSubject("$field must not contain ASCII whitespace or control characters")
+        }
+    }
+}
+
+/// Lowercase ASCII helper for case-insensitive lookup and error classification.
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let r = try { out.to_str()? }
+    match r {
+        .Ok(res) => res
+        .Err(_) => ""
+    }
+}
+
+/// Uppercase ASCII helper for case-insensitive NATS operation names.
+priv fn to_ascii_upper_bytes(buf: [u8], from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    for i in from..to {
+        let b = buf[i]
+        if b >= 97 && b <= 122 {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let r = try { out.to_str()? }
+    match r {
+        .Ok(res) => res
+        .Err(_) => ""
+    }
+}

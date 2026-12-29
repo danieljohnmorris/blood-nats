@@ -1,0 +1,829 @@
+namespace nats
+
+/// Server `INFO {...}` metadata sent by a NATS server upon connection.
+@derive(Eq, std.Json)
+pub struct ServerInfo {
+    pub server_id: str = "",
+    pub server_name: str = "",
+    pub version: str = "",
+    pub proto: u32 = 1,
+    pub host: str = "",
+    pub port: u16 = 4222,
+    pub headers: bool = false,
+    pub max_payload: u64 = DEFAULT_MAX_PAYLOAD_BYTES,
+    pub tls_required: bool = false,
+    pub tls_verify: bool = false,
+    pub jetstream: bool = false,
+    pub client_id: u64 = 0,
+    pub nonce: Option<str> = .None,
+}
+
+/// Presence-aware representation of an asynchronous `INFO` update so omitted JSON fields
+/// do not silently overwrite previously negotiated capabilities.
+@derive(Eq, std.Json)
+pub struct ServerInfoPatch {
+    pub server_id: Option<str> = .None,
+    pub server_name: Option<str> = .None,
+    pub version: Option<str> = .None,
+    pub proto: Option<u32> = .None,
+    pub host: Option<str> = .None,
+    pub port: Option<u16> = .None,
+    pub headers: Option<bool> = .None,
+    pub max_payload: Option<u64> = .None,
+    pub tls_required: Option<bool> = .None,
+    pub tls_verify: Option<bool> = .None,
+    pub jetstream: Option<bool> = .None,
+    pub client_id: Option<u64> = .None,
+    pub nonce: Option<str> = .None,
+}
+
+/// Merge a presence-aware `ServerInfoPatch` onto an established `ServerInfo`.
+pub fn merge_server_info(base: ServerInfo, patch: ServerInfoPatch) -> ServerInfo {
+    let out = base.clone()
+    if patch.server_id is .Some(v) { out.server_id = v.clone() }
+    if patch.server_name is .Some(v) { out.server_name = v.clone() }
+    if patch.version is .Some(v) { out.version = v.clone() }
+    if patch.proto is .Some(v) { out.proto = v }
+    if patch.host is .Some(v) { out.host = v.clone() }
+    if patch.port is .Some(v) { out.port = v }
+    if patch.headers is .Some(v) { out.headers = v }
+    if patch.max_payload is .Some(v) { out.max_payload = v }
+    if patch.tls_required is .Some(v) { out.tls_required = v }
+    if patch.tls_verify is .Some(v) { out.tls_verify = v }
+    if patch.jetstream is .Some(v) { out.jetstream = v }
+    if patch.client_id is .Some(v) { out.client_id = v }
+    if patch.nonce is .Some(v) { out.nonce = .Some(v.clone()) }
+    out
+}
+
+impl std.Show for ServerInfo {
+    fn show(info: ServerInfo, mut out: str) {
+        let has_nonce = info.nonce is .Some(_)
+        out.push("ServerInfo { server_id: \"${sanitize_diagnostic(info.server_id, 64)}\", version: \"${sanitize_diagnostic(info.version, 32)}\", max_payload: ${info.max_payload}, headers: ${info.headers}, tls_required: ${info.tls_required}, has_nonce: $has_nonce }")
+    }
+}
+
+/// Client `CONNECT {...}` options (implements redacted `Show` so credentials never leak).
+/// Note: serialized `CONNECT` wire bytes returned by `encode_connect` / `take_outbound`
+/// contain credentials when configured and must never be logged.
+/// Note: dynamic server-nonce NKey/JWT challenge signing is not performed by `ClientSession`.
+@derive(Eq, std.Json)
+pub struct ConnectOpts {
+    pub verbose: bool = false,
+    pub pedantic: bool = false,
+    pub tls_required: bool = false,
+    pub auth_token: Option<str> = .None,
+    pub user: Option<str> = .None,
+    pub pass: Option<str> = .None,
+    pub name: str = "blood-nats",
+    pub lang: str = "blood",
+    pub version: str = "0.1.0",
+    pub protocol: u32 = 1,
+    pub echo: bool = true,
+    pub headers: bool = true,
+    pub no_responders: bool = true,
+    pub jwt: Option<str> = .None,
+    pub sig: Option<str> = .None,
+}
+
+impl std.Show for ConnectOpts {
+    fn show(c: ConnectOpts, mut out: str) {
+        let has_auth = c.has_credentials()
+        out.push("ConnectOpts { name: \"${sanitize_diagnostic(c.name, 64)}\", tls_required: ${c.tls_required}, headers: ${c.headers}, no_responders: ${c.no_responders}, has_credentials: $has_auth }")
+    }
+}
+
+/// Returns `true` if any credential field (`user`, `pass`, `auth_token`, `jwt`, `sig`) is configured.
+pub fn ConnectOpts.has_credentials(c: ConnectOpts) -> bool {
+    c.user is .Some(_) || c.auth_token is .Some(_) || c.pass is .Some(_) || c.jwt is .Some(_) || c.sig is .Some(_)
+}
+
+/// Validate `ConnectOpts` invariants (e.g. `no_responders` requires `headers: true`).
+pub fn validate_connect_opts(opts: ConnectOpts) fails { Error } {
+    if opts.no_responders && !opts.headers {
+        fail .InvalidConfig("ConnectOpts.no_responders requires ConnectOpts.headers == true")
+    }
+}
+
+/// A received NATS `MSG` or `HMSG` message (redacted `Show` avoids logging raw payloads).
+@derive(Eq)
+pub struct Message {
+    pub subject: str,
+    pub sid: u64,
+    pub reply_to: Option<str>,
+    pub headers: Headers,
+    pub payload: Vec<u8>,
+}
+
+impl std.Show for Message {
+    fn show(m: Message, mut out: str) {
+        out.push("Message { subject: \"${sanitize_diagnostic(m.subject, 128)}\", sid: ${m.sid}, payload_len: ${m.payload.len()} }")
+    }
+}
+
+/// Decoded server-to-client NATS protocol frame (safe `Show` redacts server error text).
+@derive(Eq)
+pub enum ServerOp {
+    Info(ServerInfo, ServerInfoPatch),
+    Msg(Message),
+    HMsg(Message),
+    Ping,
+    Pong,
+    Ok,
+    Err(str),
+}
+
+impl std.Show for ServerOp {
+    fn show(op: ServerOp, mut out: str) {
+        match op {
+            .Info(info, _) => out.push("ServerOp.Info($info)")
+            .Msg(m) => out.push("ServerOp.Msg($m)")
+            .HMsg(m) => out.push("ServerOp.HMsg($m)")
+            .Ping => out.push("ServerOp.Ping")
+            .Pong => out.push("ServerOp.Pong")
+            .Ok => out.push("ServerOp.Ok")
+            .Err(_) => out.push("ServerOp.Err(<redacted>)")
+        }
+    }
+}
+
+priv fn decimal_len(n: u64) -> u64 {
+    if n == 0 { return 1 }
+    let v = n
+    let digits: u64 = 0
+    while v > 0 {
+        digits += 1
+        v = v / 10
+    }
+    digits
+}
+
+/// Compute exact wire length of a `PUB` frame before allocation (caller must pre-validate lengths).
+priv fn pub_wire_len(subject: str, reply_to: Option<str>, payload_len: u64) -> u64 {
+    let rt_len: u64 = match reply_to {
+        .Some(rt) => 1 + rt.len()
+        .None => 0
+    }
+    // "PUB " (4) + subject + [SP + reply] + SP (1) + digits + "\r\n" (2) + payload + "\r\n" (2)
+    9 + subject.len() + rt_len + decimal_len(payload_len) + payload_len
+}
+
+/// Compute exact wire length of an `HPUB` frame before allocation (caller must pre-validate lengths).
+priv fn hpub_wire_len(subject: str, reply_to: Option<str>, hdr_len: u64, payload_len: u64) -> u64 {
+    let rt_len: u64 = match reply_to {
+        .Some(rt) => 1 + rt.len()
+        .None => 0
+    }
+    let total = hdr_len + payload_len
+    // "HPUB " (5) + subject + [SP + reply] + SP (1) + hdr_digits + SP (1) + total_digits + "\r\n" (2) + total + "\r\n" (2)
+    11 + subject.len() + rt_len + decimal_len(hdr_len) + decimal_len(total) + total
+}
+
+/// Compute exact wire length of `SUB` + `UNSUB sid 1` + `PUB` batch for request preflight.
+priv fn sub_unsub_wire_len(inbox: str, sid: u64) -> u64 {
+    let sid_d = decimal_len(sid)
+    // "SUB " (4) + inbox + " " (1) + sid + "\r\n" (2) + "UNSUB " (6) + sid + " 1\r\n" (4)
+    17 + inbox.len() + sid_d + sid_d
+}
+
+/// Encode `CONNECT <json>\r\n` (enforces exact `MAX_CONTROL_LINE_BYTES` before `\r\n`).
+pub fn encode_connect(opts: ConnectOpts) -> std.bytes.Bytes fails { Error } {
+    validate_connect_opts(opts)?
+    let json_str = std.json.encode(opts)
+    // "CONNECT " is 8 bytes; MAX_CONTROL_LINE_BYTES excludes terminating "\r\n".
+    if json_str.len() > MAX_CONTROL_LINE_BYTES - 8 {
+        fail .InvalidConfig("CONNECT control line exceeds MAX_CONTROL_LINE_BYTES")
+    }
+    let out = std.bytes.Bytes.with_capacity(json_str.len() + 10)
+    out.push_str("CONNECT ")
+    out.push_str(json_str)
+    out.push_str("\r\n")
+    out
+}
+
+/// Encode `PUB <subject> [reply-to] <#bytes>\r\n<payload>\r\n`.
+pub fn encode_pub(
+    subject: str,
+    reply_to: Option<str>,
+    payload: [u8],
+    max_payload: u64 = DEFAULT_MAX_PAYLOAD_BYTES,
+) -> std.bytes.Bytes fails { Error } {
+    if max_payload == 0 || max_payload > HARD_MAX_PAYLOAD_BYTES {
+        fail .InvalidConfig("max_payload must be in 1..=$HARD_MAX_PAYLOAD_BYTES")
+    }
+    validate_pub_subject(subject)?
+    if reply_to is .Some(rt) {
+        validate_pub_subject(rt)?
+    }
+    if payload.len() > max_payload {
+        fail .PayloadTooLarge { size: payload.len(), max: max_payload }
+    }
+    let cap = pub_wire_len(subject, reply_to, payload.len())
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_str("PUB ")
+    out.push_str(subject)
+    if reply_to is .Some(rt) {
+        out.push_byte(32)
+        out.push_str(rt)
+    }
+    out.push_byte(32)
+    out.push_str("${payload.len()}")
+    out.push_str("\r\n")
+    out.push_bytes(payload)
+    out.push_str("\r\n")
+    out
+}
+
+/// Encode `HPUB <subject> [reply-to] <#hdr_bytes> <#total_bytes>\r\n<hdrs><payload>\r\n`.
+pub fn encode_hpub(
+    subject: str,
+    reply_to: Option<str>,
+    headers: Headers,
+    payload: [u8],
+    max_payload: u64 = DEFAULT_MAX_PAYLOAD_BYTES,
+) -> std.bytes.Bytes fails { Error } {
+    if max_payload == 0 || max_payload > HARD_MAX_PAYLOAD_BYTES {
+        fail .InvalidConfig("max_payload must be in 1..=$HARD_MAX_PAYLOAD_BYTES")
+    }
+    validate_pub_subject(subject)?
+    if reply_to is .Some(rt) {
+        validate_pub_subject(rt)?
+    }
+    let hdr_bytes = encode_headers(headers)?
+    if hdr_bytes.len() > max_payload || payload.len() > max_payload - hdr_bytes.len() {
+        let total = if hdr_bytes.len() <= std.u64.MAX - payload.len() {
+            hdr_bytes.len() + payload.len()
+        } else {
+            std.u64.MAX
+        }
+        fail .PayloadTooLarge { size: total, max: max_payload }
+    }
+    let total_len = hdr_bytes.len() + payload.len()
+    let cap = hpub_wire_len(subject, reply_to, hdr_bytes.len(), payload.len())
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_str("HPUB ")
+    out.push_str(subject)
+    if reply_to is .Some(rt) {
+        out.push_byte(32)
+        out.push_str(rt)
+    }
+    out.push_str(" ${hdr_bytes.len()} ${total_len}\r\n")
+    out.push_bytes(hdr_bytes.view_of())
+    out.push_bytes(payload)
+    out.push_str("\r\n")
+    out
+}
+
+/// Encode `SUB <subject> [queue-group] <sid>\r\n`.
+pub fn encode_sub(subject: str, queue_group: Option<str>, sid: u64) -> std.bytes.Bytes fails { Error } {
+    validate_sub_subject(subject)?
+    if sid == 0 {
+        fail .InvalidConfig("sid must be >= 1")
+    }
+    let qg_len: u64 = if queue_group is .Some(qg) {
+        validate_queue_group(qg)?
+        1 + qg.len()
+    } else {
+        0
+    }
+    let cap = 7 + subject.len() + qg_len + decimal_len(sid)
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_str("SUB ")
+    out.push_str(subject)
+    if queue_group is .Some(qg) {
+        out.push_byte(32)
+        out.push_str(qg)
+    }
+    out.push_str(" $sid\r\n")
+    out
+}
+
+/// Encode `UNSUB <sid> [max_msgs]\r\n`.
+pub fn encode_unsub(sid: u64, max_msgs: Option<u64>) -> std.bytes.Bytes fails { Error } {
+    if sid == 0 {
+        fail .InvalidConfig("sid must be >= 1")
+    }
+    let extra: u64 = match max_msgs {
+        .Some(m) => 1 + decimal_len(m)
+        .None => 0
+    }
+    let out = std.bytes.Bytes.with_capacity(8 + decimal_len(sid) + extra)
+    out.push_str("UNSUB $sid")
+    if max_msgs is .Some(m) {
+        out.push_str(" $m")
+    }
+    out.push_str("\r\n")
+    out
+}
+
+/// Encode `PING\r\n`.
+pub fn encode_ping() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(6)
+    out.push_str("PING\r\n")
+    out
+}
+
+/// Encode `PONG\r\n`.
+pub fn encode_pong() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(6)
+    out.push_str("PONG\r\n")
+    out
+}
+
+@derive(Eq)
+priv enum ParserState {
+    ReadingControlLine(u64),
+    ReadingMsg {
+        subject: str,
+        sid: u64,
+        reply_to: Option<str>,
+        payload_len: u64,
+    },
+    ReadingHMsg {
+        subject: str,
+        sid: u64,
+        reply_to: Option<str>,
+        hdr_len: u64,
+        total_len: u64,
+    },
+    Failed,
+}
+
+/// Streaming, stateful, sans-I/O NATS wire protocol parser (`caps: []`).
+/// - Handles arbitrary TCP chunking (including 1-byte chunks) without reparsing control lines.
+/// - Enforces coherent buffer capacity (`max_buffer >= max_payload + MAX_CONTROL_LINE_BYTES + 4`).
+/// - Monotonically clamps `effective_max_payload` (never enlarges past local or prior lowered ceiling).
+/// - Transitions to a terminal `Failed` state on any framing/protocol error until `reset()`.
+@derive(Eq)
+pub struct Parser {
+    priv buf: Vec<u8>,
+    priv pos: u64,
+    priv total_fed: u64,
+    priv total_consumed: u64,
+    priv cur_frame_start: u64,
+    priv last_frame_start: u64,
+    priv local_max_payload: u64,
+    priv effective_max_payload: u64,
+    priv max_buffer: u64,
+    priv state: ParserState,
+}
+
+impl std.Show for Parser {
+    fn show(p: Parser, mut out: str) {
+        let unread = if p.buf.len() >= p.pos { p.buf.len() - p.pos } else { 0 }
+        let failed = p.state == .Failed
+        out.push("Parser { unread_bytes: $unread, effective_max_payload: ${p.effective_max_payload}, max_buffer: ${p.max_buffer}, failed: $failed }")
+    }
+}
+
+/// Minimum parser buffer capacity required to receive a full frame of `max_payload` bytes.
+/// Validates `max_payload` in `1..=HARD_MAX_PAYLOAD_BYTES` to prevent unsigned overflow.
+pub fn min_buffer_for_payload(max_payload: u64) -> u64 fails { Error } {
+    if max_payload == 0 || max_payload > HARD_MAX_PAYLOAD_BYTES {
+        fail .InvalidConfig("max_payload must be in 1..=$HARD_MAX_PAYLOAD_BYTES")
+    }
+    max_payload + MAX_CONTROL_LINE_BYTES + 4
+}
+
+pub fn Parser.new(
+    max_payload: u64 = DEFAULT_MAX_PAYLOAD_BYTES,
+    max_buffer: u64 = DEFAULT_MAX_BUFFER_BYTES,
+) -> Parser fails { Error } {
+    let min_buf = min_buffer_for_payload(max_payload)?
+    if max_buffer < min_buf {
+        fail .InvalidConfig("max_buffer must be >= max_payload + MAX_CONTROL_LINE_BYTES + 4")
+    }
+    Parser {
+        buf: []
+        pos: 0
+        total_fed: 0
+        total_consumed: 0
+        cur_frame_start: 0
+        last_frame_start: 0
+        local_max_payload: max_payload
+        effective_max_payload: max_payload
+        max_buffer: max_buffer
+        state: .ReadingControlLine(0)
+    }
+}
+
+pub fn Parser.unread_bytes(p: Parser) -> u64 {
+    if p.buf.len() >= p.pos { p.buf.len() - p.pos } else { 0 }
+}
+
+pub fn Parser.total_fed_bytes(p: Parser) -> u64 {
+    p.total_fed
+}
+
+pub fn Parser.last_frame_start_byte(p: Parser) -> u64 {
+    p.last_frame_start
+}
+
+pub fn Parser.effective_max_payload(p: Parser) -> u64 {
+    p.effective_max_payload
+}
+
+pub fn Parser.is_failed(p: Parser) -> bool {
+    p.state == .Failed
+}
+
+/// Reset parser buffer and state after a failure, TLS upgrade, or reconnect.
+pub fn Parser.reset(mut p: Parser) {
+    p.buf = []
+    p.pos = 0
+    p.total_fed = 0
+    p.total_consumed = 0
+    p.cur_frame_start = 0
+    p.last_frame_start = 0
+    p.effective_max_payload = p.local_max_payload
+    p.state = .ReadingControlLine(0)
+}
+
+/// Monotonically restrict `effective_max_payload` (never enlarges past current ceiling;
+/// must be called at a frame boundary, not mid-payload).
+pub fn Parser.clamp_max_payload(mut p: Parser, limit: u64) fails { Error } {
+    if limit == 0 {
+        fail .InvalidConfig("max_payload must be >= 1")
+    }
+    if !(p.state is .ReadingControlLine(_)) {
+        fail .InvalidState("cannot change max_payload mid-frame")
+    }
+    if limit < p.effective_max_payload {
+        p.effective_max_payload = limit
+    }
+}
+
+/// Signal transport EOF after all complete frames have been drained: fails with `.TruncatedFrame`
+/// if any partial control line or payload remains.
+pub fn Parser.finish_eof(mut p: Parser) fails { Error } {
+    if p.state == .Failed {
+        fail .InvalidState("parser is in terminal failed state")
+    }
+    let has_partial = p.unread_bytes() > 0 || !(p.state is .ReadingControlLine(_))
+    if has_partial {
+        p.state = .Failed
+        fail .TruncatedFrame
+    }
+}
+
+priv fn compact_if_needed(mut p: Parser) {
+    if p.pos == 0 { return }
+    if p.pos >= p.buf.len() {
+        p.buf = []
+        p.pos = 0
+        return
+    }
+    let rem = p.buf.len() - p.pos
+    if p.pos >= 65_536 && p.pos >= rem {
+        let next = Vec.with_capacity<u8>(rem)
+        for i in p.pos..p.buf.len() {
+            next.push(p.buf[i])
+        }
+        p.buf = next
+        p.pos = 0
+    }
+}
+
+/// Feed raw bytes from the network into the parser buffer (enforces `max_buffer` before copying).
+pub fn Parser.feed(mut p: Parser, chunk: [u8]) fails { Error } {
+    if p.state == .Failed {
+        fail .InvalidState("parser is in terminal failed state")
+    }
+    compact_if_needed(mut p)
+    let unread = p.unread_bytes()
+    if chunk.len() > p.max_buffer || unread > p.max_buffer - chunk.len() {
+        p.state = .Failed
+        fail .BufferOverflow(p.max_buffer)
+    }
+    for b in chunk {
+        p.buf.push(b)
+    }
+    p.total_fed += chunk.len()
+}
+
+/// Incrementally scan for `\r\n` starting from `p.pos + scan_offset`, rejecting bare CR/LF,
+/// prohibited control bytes, and control lines exceeding `MAX_CONTROL_LINE_BYTES`.
+priv fn scan_control_line(mut p: Parser, scan_offset: u64) -> Option<u64> fails { Error } {
+    let n = p.buf.len()
+    let i = p.pos + scan_offset
+    while i < n {
+        let line_len = i - p.pos
+        let b = p.buf[i]
+        if b == 13 {
+            if i + 1 >= n {
+                p.state = .ReadingControlLine(line_len)
+                return .None
+            }
+            if p.buf[i + 1] == 10 {
+                return .Some(i)
+            }
+            p.state = .Failed
+            fail .ProtocolError("bare CR in NATS control line")
+        }
+        if b == 10 {
+            p.state = .Failed
+            fail .ProtocolError("bare LF in NATS control line")
+        }
+        if line_len >= MAX_CONTROL_LINE_BYTES {
+            p.state = .Failed
+            fail .ProtocolError("control line exceeds MAX_CONTROL_LINE_BYTES")
+        }
+        if (b < 32 && b != 9) || b == 127 {
+            p.state = .Failed
+            fail .ProtocolError("prohibited control byte in NATS control line")
+        }
+        i += 1
+    }
+    p.state = .ReadingControlLine(n - p.pos)
+    .None
+}
+
+priv fn slice_to_str(buf: [u8], from: u64, to: u64) -> str fails { Error } {
+    let b = std.bytes.Bytes.with_capacity(to - from)
+    for i in from..to {
+        b.push_byte(buf[i])
+    }
+    b.to_str() catch { _ => fail .ProtocolError("invalid UTF-8 in NATS control line") }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32 || b == 9
+}
+
+priv fn split_ascii_ws(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: Option<u64> = .None
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if is_ascii_ws(b) {
+            if start is .Some(s) {
+                out.push(line[s..i].clone())
+                start = .None
+            }
+        } else if start is .None {
+            start = .Some(i)
+        }
+    }
+    if start is .Some(s) {
+        out.push(line[s..line.len()].clone())
+    }
+    out
+}
+
+priv fn fail_parser(mut p: Parser, err: Error) -> Error {
+    p.state = .Failed
+    err.clone()
+}
+
+/// Parse the next complete `ServerOp` frame from the buffer, or return `.None` if more bytes are needed.
+pub fn Parser.next_frame(mut p: Parser) -> Option<ServerOp> fails { Error } {
+    if p.state == .Failed {
+        fail .InvalidState("parser is in terminal failed state")
+    }
+    while true {
+        compact_if_needed(mut p)
+
+        // Fast path: finish reading a previously parsed MSG payload without reparsing the control line.
+        if p.state is .ReadingMsg { subject, sid, reply_to, payload_len } {
+            let unread = p.unread_bytes()
+            if unread < payload_len + 2 {
+                return .None
+            }
+            let pay_end = p.pos + payload_len
+            if p.buf[pay_end] != 13 || p.buf[pay_end + 1] != 10 {
+                fail fail_parser(mut p, .ProtocolError("MSG payload missing terminating CRLF"))
+            }
+            let out_subj = subject.clone()
+            let out_reply = reply_to.clone()
+            let payload = Vec.with_capacity<u8>(payload_len)
+            for i in p.pos..pay_end {
+                payload.push(p.buf[i])
+            }
+            p.total_consumed += (pay_end + 2) - p.pos
+            p.pos = pay_end + 2
+            p.last_frame_start = p.cur_frame_start
+            p.state = .ReadingControlLine(0)
+            return .Some(.Msg(Message {
+                subject: out_subj
+                sid: sid
+                reply_to: out_reply
+                headers: Headers.new()
+                payload: payload
+            }))
+        }
+
+        // Fast path: finish reading a previously parsed HMSG header+payload block.
+        if p.state is .ReadingHMsg { subject, sid, reply_to, hdr_len, total_len } {
+            let unread = p.unread_bytes()
+            if unread < total_len + 2 {
+                return .None
+            }
+            let total_end = p.pos + total_len
+            if p.buf[total_end] != 13 || p.buf[total_end + 1] != 10 {
+                fail fail_parser(mut p, .ProtocolError("HMSG payload missing terminating CRLF"))
+            }
+            let out_subj = subject.clone()
+            let out_reply = reply_to.clone()
+            let hdr_end = p.pos + hdr_len
+            let hdr_vec = Vec.with_capacity<u8>(hdr_len)
+            for i in p.pos..hdr_end {
+                hdr_vec.push(p.buf[i])
+            }
+            let hdrs = parse_headers(hdr_vec.view_of()) catch { e => fail fail_parser(mut p, e) }
+            let payload_len = total_len - hdr_len
+            let payload = Vec.with_capacity<u8>(payload_len)
+            for i in hdr_end..total_end {
+                payload.push(p.buf[i])
+            }
+            p.total_consumed += (total_end + 2) - p.pos
+            p.pos = total_end + 2
+            p.last_frame_start = p.cur_frame_start
+            p.state = .ReadingControlLine(0)
+            return .Some(.HMsg(Message {
+                subject: out_subj
+                sid: sid
+                reply_to: out_reply
+                headers: hdrs
+                payload: payload
+            }))
+        }
+
+        // Otherwise scan for the next control line.
+        let scan_off: u64 = match p.state {
+            .ReadingControlLine(off) => off
+            _ => 0
+        }
+        let .Some(eol) = scan_control_line(mut p, scan_off)? else { return .None }
+        let line_start = p.pos
+        let after_line = eol + 2
+        let frame_start = p.total_consumed
+
+        if eol == line_start {
+            fail fail_parser(mut p, .ProtocolError("empty NATS control line"))
+        }
+        if is_ascii_ws(p.buf[line_start]) {
+            fail fail_parser(mut p, .ProtocolError("leading whitespace in NATS control line"))
+        }
+
+        let op_end = line_start
+        while op_end < eol && !is_ascii_ws(p.buf[op_end]) {
+            op_end += 1
+        }
+        let op_name = to_ascii_upper_bytes(p.buf.view_of(), line_start, op_end)
+
+        let rest_start = op_end
+        while rest_start < eol && is_ascii_ws(p.buf[rest_start]) {
+            rest_start += 1
+        }
+        let rest_end = eol
+        while rest_end > rest_start && is_ascii_ws(p.buf[rest_end - 1]) {
+            rest_end -= 1
+        }
+
+        if op_name == "PING" {
+            if rest_start < rest_end {
+                fail fail_parser(mut p, .ProtocolError("unexpected operand on PING"))
+            }
+            p.total_consumed += after_line - p.pos
+            p.pos = after_line
+            p.last_frame_start = frame_start
+            p.state = .ReadingControlLine(0)
+            return .Some(.Ping)
+        }
+        if op_name == "PONG" {
+            if rest_start < rest_end {
+                fail fail_parser(mut p, .ProtocolError("unexpected operand on PONG"))
+            }
+            p.total_consumed += after_line - p.pos
+            p.pos = after_line
+            p.last_frame_start = frame_start
+            p.state = .ReadingControlLine(0)
+            return .Some(.Pong)
+        }
+        if op_name == "+OK" {
+            if rest_start < rest_end {
+                fail fail_parser(mut p, .ProtocolError("unexpected operand on +OK"))
+            }
+            p.total_consumed += after_line - p.pos
+            p.pos = after_line
+            p.last_frame_start = frame_start
+            p.state = .ReadingControlLine(0)
+            return .Some(.Ok)
+        }
+        if op_name == "-ERR" {
+            let msg = if rest_start < rest_end {
+                slice_to_str(p.buf.view_of(), rest_start, rest_end) catch { e => fail fail_parser(mut p, e) }
+            } else {
+                ""
+            }
+            p.total_consumed += after_line - p.pos
+            p.pos = after_line
+            p.last_frame_start = frame_start
+            p.state = .ReadingControlLine(0)
+            return .Some(.Err(msg))
+        }
+        if op_name == "INFO" {
+            if op_end == eol || rest_start >= rest_end {
+                fail fail_parser(mut p, .ProtocolError("INFO missing JSON payload"))
+            }
+            let json_str = slice_to_str(p.buf.view_of(), rest_start, rest_end) catch { e => fail fail_parser(mut p, e) }
+            let info = std.json.decode<ServerInfo>(json_str) catch {
+                _ => fail fail_parser(mut p, .ProtocolError("malformed INFO JSON"))
+            }
+            let patch = std.json.decode<ServerInfoPatch>(json_str) catch {
+                _ => fail fail_parser(mut p, .ProtocolError("malformed INFO JSON"))
+            }
+            p.total_consumed += after_line - p.pos
+            p.pos = after_line
+            p.last_frame_start = frame_start
+            p.state = .ReadingControlLine(0)
+            return .Some(.Info(info, patch))
+        }
+        if op_name == "MSG" {
+            if op_end == eol || rest_start >= rest_end {
+                fail fail_parser(mut p, .ProtocolError("MSG missing operands"))
+            }
+            let rest = slice_to_str(p.buf.view_of(), rest_start, rest_end) catch { e => fail fail_parser(mut p, e) }
+            let parts = split_ascii_ws(rest)
+            if parts.len() != 3 && parts.len() != 4 {
+                fail fail_parser(mut p, .ProtocolError("invalid MSG control line field count"))
+            }
+            let subject = parts[0].clone()
+            validate_pub_subject(subject) catch { e => fail fail_parser(mut p, e) }
+            let sid = parse_u64_exact(parts[1]) catch { e => fail fail_parser(mut p, e) }
+            if sid == 0 {
+                fail fail_parser(mut p, .ProtocolError("MSG sid must be >= 1"))
+            }
+            let reply_to: Option<str> = if parts.len() == 4 {
+                validate_pub_subject(parts[2]) catch { e => fail fail_parser(mut p, e) }
+                .Some(parts[2].clone())
+            } else {
+                .None
+            }
+            let nbytes = parse_u64_exact(parts[parts.len() - 1]) catch { e => fail fail_parser(mut p, e) }
+            if nbytes > p.effective_max_payload {
+                fail fail_parser(mut p, .PayloadTooLarge { size: nbytes, max: p.effective_max_payload })
+            }
+            p.total_consumed += after_line - p.pos
+            p.pos = after_line
+            p.cur_frame_start = frame_start
+            p.state = .ReadingMsg {
+                subject: subject
+                sid: sid
+                reply_to: reply_to
+                payload_len: nbytes
+            }
+            continue
+        }
+        if op_name == "HMSG" {
+            if op_end == eol || rest_start >= rest_end {
+                fail fail_parser(mut p, .ProtocolError("HMSG missing operands"))
+            }
+            let rest = slice_to_str(p.buf.view_of(), rest_start, rest_end) catch { e => fail fail_parser(mut p, e) }
+            let parts = split_ascii_ws(rest)
+            if parts.len() != 4 && parts.len() != 5 {
+                fail fail_parser(mut p, .ProtocolError("invalid HMSG control line field count"))
+            }
+            let subject = parts[0].clone()
+            validate_pub_subject(subject) catch { e => fail fail_parser(mut p, e) }
+            let sid = parse_u64_exact(parts[1]) catch { e => fail fail_parser(mut p, e) }
+            if sid == 0 {
+                fail fail_parser(mut p, .ProtocolError("HMSG sid must be >= 1"))
+            }
+            let reply_to: Option<str> = if parts.len() == 5 {
+                validate_pub_subject(parts[2]) catch { e => fail fail_parser(mut p, e) }
+                .Some(parts[2].clone())
+            } else {
+                .None
+            }
+            let hdr_len = parse_u64_exact(parts[parts.len() - 2]) catch { e => fail fail_parser(mut p, e) }
+            let total_len = parse_u64_exact(parts[parts.len() - 1]) catch { e => fail fail_parser(mut p, e) }
+            if hdr_len < MIN_HEADER_BLOCK_BYTES {
+                fail fail_parser(mut p, .ProtocolError("HMSG header_bytes below minimum 12 bytes"))
+            }
+            if hdr_len > total_len {
+                fail fail_parser(mut p, .ProtocolError("HMSG header_bytes exceeds total_bytes"))
+            }
+            if hdr_len > MAX_HEADER_BLOCK_BYTES {
+                fail fail_parser(mut p, .InvalidHeader("HMSG header_bytes exceeds MAX_HEADER_BLOCK_BYTES"))
+            }
+            if total_len > p.effective_max_payload {
+                fail fail_parser(mut p, .PayloadTooLarge { size: total_len, max: p.effective_max_payload })
+            }
+            p.total_consumed += after_line - p.pos
+            p.pos = after_line
+            p.cur_frame_start = frame_start
+            p.state = .ReadingHMsg {
+                subject: subject
+                sid: sid
+                reply_to: reply_to
+                hdr_len: hdr_len
+                total_len: total_len
+            }
+            continue
+        }
+
+        fail fail_parser(mut p, .ProtocolError("unknown NATS server operation"))
+    }
+    .None
+}

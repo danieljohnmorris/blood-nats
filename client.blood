@@ -1,0 +1,1026 @@
+namespace nats
+
+/// Connection lifecycle state for a sans-I/O `ClientSession`.
+@derive(Copy, Eq, Show)
+pub enum SessionState {
+    /// Waiting for the initial `INFO` frame from the server.
+    AwaitInfo,
+    /// TLS is required before emitting `CONNECT` (and any credentials). Host must upgrade + verify TLS,
+    /// then call `mark_tls_established()`. No NATS input is accepted in this state.
+    AwaitTlsUpgrade,
+    /// `CONNECT` and handshake `PING` are queued in the outbound buffer, awaiting `take_outbound()`.
+    /// Premature `PONG`s are rejected until the host drains the handshake bytes.
+    HandshakeQueued,
+    /// Handshake bytes have been drained via `take_outbound()`; awaiting server `PONG` to confirm processing.
+    AwaitHandshakeResponse,
+    /// Handshake confirmed; application operations (`publish`, `subscribe`, `request`) are permitted.
+    Connected,
+    /// Session is closed or terminated by a fatal error.
+    Closed,
+}
+
+/// Resource limits and transport security configuration for `ClientSession`.
+@derive(Copy, Eq, Show)
+pub struct SessionConfig {
+    /// Set to `true` when the underlying transport is already TLS-encrypted and peer-verified.
+    pub transport_is_tls: bool = false,
+    /// Explicit opt-in required to send credentials over plaintext when `transport_is_tls == false`.
+    pub allow_plaintext_credentials: bool = false,
+    /// Local ceiling on both inbound and outbound payload sizes (never enlarged by server `INFO`).
+    pub max_payload: u64 = DEFAULT_MAX_PAYLOAD_BYTES,
+    /// Maximum unread inbound buffer size (must be `>= max_payload + MAX_CONTROL_LINE_BYTES + 4`).
+    pub max_inbound_buffer: u64 = DEFAULT_MAX_BUFFER_BYTES,
+    /// Maximum queued outbound bytes before backpressure (`Error.OutboundFull`).
+    pub max_outbound_bytes: u64 = DEFAULT_MAX_OUTBOUND_BYTES,
+    /// Maximum concurrent active subscriptions.
+    pub max_subscriptions: u64 = DEFAULT_MAX_SUBSCRIPTIONS,
+    /// Maximum concurrent pending requests.
+    pub max_pending_requests: u64 = DEFAULT_MAX_PENDING_REQUESTS,
+}
+
+/// Handle identifying an in-flight request-reply exchange (redacted `Show` omits inbox string).
+@derive(Eq)
+pub struct RequestHandle {
+    pub sid: u64,
+    pub inbox: str,
+}
+
+impl std.Show for RequestHandle {
+    fn show(h: RequestHandle, mut out: str) {
+        out.push("RequestHandle { sid: ${h.sid} }")
+    }
+}
+
+/// Active subscription record tracked by `ClientSession`.
+@derive(Eq)
+pub struct Subscription {
+    pub sid: u64,
+    pub subject: str,
+    pub queue_group: Option<str>,
+    pub delivered: u64,
+    pub max_msgs: Option<u64>,
+    priv dispatched_at_byte: Option<u64>,
+}
+
+impl std.Show for Subscription {
+    fn show(s: Subscription, mut out: str) {
+        out.push("Subscription { sid: ${s.sid}, delivered: ${s.delivered}, max_msgs: ${s.max_msgs} }")
+    }
+}
+
+@derive(Eq)
+priv struct PendingRequest {
+    sid: u64,
+    inbox: str,
+    deadline_ms: Option<u64>,
+}
+
+/// High-level event surfaced to the caller when processing inbound NATS frames.
+@derive(Eq)
+pub enum SessionEvent {
+    /// Server, client, or credential policy requires TLS before `CONNECT` may be queued.
+    /// Host must upgrade + verify TLS, then call `session.mark_tls_established()?`.
+    TlsUpgradeRequired(ServerInfo),
+    /// Protocol handshake confirmed (`INFO` → `CONNECT` + `PING` drained → `PONG`). Emitted once.
+    Connected(ServerInfo),
+    /// Asynchronous `INFO` metadata update received after connection establishment.
+    InfoUpdated(ServerInfo),
+    /// Normal message delivered to an active subscription.
+    Message(Message),
+    /// Reply matched to a pending request-reply handle.
+    Reply { request: RequestHandle, message: Message },
+    /// Server reported `503 No Responders` (empty payload) for a pending request-reply handle.
+    NoResponders(RequestHandle),
+    /// Server `-ERR` message received (`fatal: true` means session transitioned to `Closed`).
+    ServerError { message: str, fatal: bool },
+    /// Server `PONG` received in response to an application `ping()`.
+    Pong,
+}
+
+impl std.Show for SessionEvent {
+    fn show(ev: SessionEvent, mut out: str) {
+        match ev {
+            .TlsUpgradeRequired(info) => out.push("SessionEvent.TlsUpgradeRequired($info)")
+            .Connected(info) => out.push("SessionEvent.Connected($info)")
+            .InfoUpdated(info) => out.push("SessionEvent.InfoUpdated($info)")
+            .Message(m) => out.push("SessionEvent.Message($m)")
+            .Reply { request, message } => out.push("SessionEvent.Reply { sid: ${request.sid}, payload_len: ${message.payload.len()} }")
+            .NoResponders(req) => out.push("SessionEvent.NoResponders($req)")
+            .ServerError { message: _, fatal } => {
+                out.push("SessionEvent.ServerError { fatal: $fatal }")
+            }
+            .Pong => out.push("SessionEvent.Pong")
+        }
+    }
+}
+
+/// Explicit scheduling result for `ClientSession.next_event()` so work budgets and control-output
+/// backpressure never masquerade as transport starvation.
+@derive(Eq, Show)
+pub enum PollResult {
+    /// An application or lifecycle event is ready.
+    Event(SessionEvent),
+    /// More inbound bytes (or TLS upgrade confirmation) are needed before another event can be produced.
+    NeedInput,
+    /// Mandatory control output (e.g. keepalive `PONG`s) reached its bound; host must drain `take_outbound()`
+    /// before continuing to process inbound frames.
+    NeedOutput,
+    /// Per-call internal work budget (`MAX_INTERNAL_STEPS_PER_CALL`) was reached while buffered frames
+    /// may still remain; host should call `next_event()` again without waiting for the socket.
+    Yield,
+    /// Session is closed (either cleanly after EOF or due to a fatal error).
+    Closed,
+}
+
+/// Structured JetStream API error object inside a response envelope.
+@derive(Eq, std.Json)
+pub struct JsApiError {
+    pub code: u64 = 0,
+    pub err_code: u64 = 0,
+    pub description: str = "",
+}
+
+@derive(Eq, std.Json)
+priv struct PubAckEnvelope {
+    stream: Option<str> = .None,
+    seq: Option<u64> = .None,
+    domain: str = "",
+    duplicate: bool = false,
+    error: Option<JsApiError> = .None,
+}
+
+/// Validated JetStream publish acknowledgment (`PubAck`) returned by stream publishes.
+@derive(Eq)
+pub struct PubAck {
+    pub stream: str,
+    pub seq: u64,
+    pub domain: str,
+    pub duplicate: bool,
+}
+
+impl std.Show for PubAck {
+    fn show(a: PubAck, mut out: str) {
+        out.push("PubAck { stream: \"${sanitize_diagnostic(a.stream, 64)}\", seq: ${a.seq}, domain: \"${sanitize_diagnostic(a.domain, 64)}\", duplicate: ${a.duplicate} }")
+    }
+}
+
+/// JetStream consumer acknowledgment wire payloads.
+@derive(Copy, Eq, Show)
+pub enum JsAck {
+    /// Positive ack (`+ACK`).
+    Ack,
+    /// Negative ack requesting redelivery (`-NAK`).
+    Nak,
+    /// In-progress heartbeat (`+WPI`).
+    InProgress,
+    /// Terminate message permanently (`+TERM`).
+    Term,
+}
+
+pub fn JsAck.as_bytes(a: JsAck) -> Vec<u8> {
+    match a {
+        .Ack => std.bytes.of_str("+ACK")
+        .Nak => std.bytes.of_str("-NAK")
+        .InProgress => std.bytes.of_str("+WPI")
+        .Term => std.bytes.of_str("+TERM")
+    }
+}
+
+/// Parse and semantically validate a JetStream `PubAck` JSON payload.
+/// Rejects error envelopes, empty/invalid streams, zero sequences, and oversized JSON.
+pub fn parse_pub_ack(payload: [u8]) -> PubAck fails { Error } {
+    if payload.is_empty() || payload.len() > MAX_PUBACK_BYTES {
+        fail .ProtocolError("JetStream PubAck payload size out of range")
+    }
+    let env = std.json.decode_bytes<PubAckEnvelope>(payload) catch {
+        _ => fail .ProtocolError("malformed JetStream PubAck JSON")
+    }
+    if env.error is .Some(err) {
+        fail .JetStreamError {
+            code: err.code
+            err_code: err.err_code
+            description: sanitize_diagnostic(err.description, 256)
+        }
+    }
+    let .Some(stream) = env.stream else {
+        fail .ProtocolError("JetStream PubAck missing stream")
+    }
+    validate_js_resource_name("JetStream stream", stream)?
+    let .Some(seq) = env.seq else {
+        fail .ProtocolError("JetStream PubAck missing seq")
+    }
+    if seq == 0 {
+        fail .ProtocolError("JetStream PubAck seq must be >= 1")
+    }
+    PubAck {
+        stream: stream
+        seq: seq
+        domain: env.domain
+        duplicate: env.duplicate
+    }
+}
+
+/// Build the JetStream API subject for stream info (`$JS.API.STREAM.INFO.<stream>`).
+pub fn js_stream_info_subject(stream: str) -> str fails { Error } {
+    validate_js_resource_name("JetStream stream", stream)?
+    let subj = "$$JS.API.STREAM.INFO.$stream"
+    validate_pub_subject(subj)?
+    subj
+}
+
+/// Build the JetStream API subject for pulling messages (`$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>`).
+pub fn js_consumer_next_subject(stream: str, consumer: str) -> str fails { Error } {
+    validate_js_resource_name("JetStream stream", stream)?
+    validate_js_resource_name("JetStream consumer", consumer)?
+    let subj = "$$JS.API.CONSUMER.MSG.NEXT.$stream.$consumer"
+    validate_pub_subject(subj)?
+    subj
+}
+
+/// Maximum queued keepalive `PONG` responses before `next_event()` returns `PollResult.NeedOutput`.
+pub const MAX_PENDING_PONGS: u64 = 64
+
+/// Strict recoverable NATS server `-ERR` allowlist: normalizes optional outer single/double quotes
+/// and ASCII case, matching only documented non-fatal permission/subject errors.
+priv fn is_recoverable_server_error(msg: str) -> bool {
+    let trimmed = msg.trim().clone()
+    let inner = if trimmed.len() >= 2 &&
+        ((trimmed.byte(0) == 39 && trimmed.byte(trimmed.len() - 1) == 39) ||
+         (trimmed.byte(0) == 34 && trimmed.byte(trimmed.len() - 1) == 34)) {
+        trimmed[1..(trimmed.len() - 1)].trim().clone()
+    } else {
+        trimmed
+    }
+    let low = to_ascii_lower(inner)
+    low == "permissions violation for subscription" ||
+    low.starts_with("permissions violation for subscription ") ||
+    low == "permissions violation for publish" ||
+    low.starts_with("permissions violation for publish ") ||
+    low == "invalid subject"
+}
+
+/// Sans-I/O NATS Core + JetStream client session state machine (`caps: []`).
+///
+/// Security & lifecycle invariants:
+/// - Requires a caller-supplied, unique per-session `inbox_prefix` (e.g. `"_INBOX.<random-id>"`).
+/// - Requires verified TLS whenever the server requires TLS, `opts.tls_required` is set, or
+///   credentials are configured (unless `config.allow_plaintext_credentials` is explicitly set).
+/// - Enforces strict parser epoch isolation across TLS upgrade (rejects trailing plaintext after INFO).
+/// - Requires `take_outbound()` to drain `CONNECT` + `PING` before accepting handshake `PONG`.
+/// - Guarantees bounded server-side `UNSUB` cleanup on request expiration via `deferred_unsubs`.
+/// - Uses explicit `PollResult` so internal work budgets yield cleanly without stranding events.
+pub struct ClientSession {
+    priv state: SessionState,
+    priv opts: ConnectOpts,
+    priv config: SessionConfig,
+    priv transport_is_tls: bool,
+    priv eof_received: bool,
+    priv server_info: Option<ServerInfo>,
+    priv effective_max_payload: u64,
+    priv headers_enabled: bool,
+    priv no_responders_enabled: bool,
+    priv parser: Parser,
+    priv outbound: std.bytes.Bytes,
+    priv deferred_unsubs: Vec<u64>,
+    priv pending_pongs: u64,
+    priv next_sid: u64,
+    priv max_dispatched_sid: u64,
+    priv next_inbox_seq: u64,
+    priv inbox_prefix: str,
+    priv subs: Map<u64, Subscription>,
+    priv pending_requests: Map<u64, PendingRequest>,
+}
+
+impl std.Show for ClientSession {
+    fn show(s: ClientSession, mut out: str) {
+        out.push("ClientSession { state: ${s.state}, subs: ${s.subs.len()}, pending_requests: ${s.pending_requests.len()}, effective_max_payload: ${s.effective_max_payload} }")
+    }
+}
+
+/// Create a new sans-I/O NATS client session.
+/// `inbox_prefix` must be a unique per-session publish subject prefix (e.g. `"_INBOX.<random-hex>"`)
+/// generated from host entropy; reply subjects are NOT authentication mechanisms.
+pub fn ClientSession.new(
+    opts: ConnectOpts,
+    inbox_prefix: str,
+    config: SessionConfig = SessionConfig {},
+) -> ClientSession fails { Error } {
+    // Prevalidate CONNECT encoding & size up front so post-TLS transition cannot fail on oversized opts.
+    let _precheck = encode_connect(opts)?
+    validate_pub_subject(inbox_prefix)?
+    if inbox_prefix.len() > MAX_SUBJECT_BYTES - 24 {
+        fail .InvalidConfig("inbox_prefix too long to append request sequence")
+    }
+    if config.max_outbound_bytes < MAX_CONTROL_LINE_BYTES + 16 {
+        fail .InvalidConfig("max_outbound_bytes too small for control frames")
+    }
+    if config.max_subscriptions == 0 || config.max_pending_requests == 0 {
+        fail .InvalidConfig("subscription and pending request limits must be >= 1")
+    }
+    let parser = Parser.new(config.max_payload, config.max_inbound_buffer)?
+    ClientSession {
+        state: .AwaitInfo
+        opts: opts.clone()
+        config: config
+        transport_is_tls: config.transport_is_tls
+        eof_received: false
+        server_info: .None
+        effective_max_payload: config.max_payload
+        headers_enabled: false
+        no_responders_enabled: false
+        parser: parser
+        outbound: std.bytes.Bytes.new()
+        deferred_unsubs: []
+        pending_pongs: 0
+        next_sid: 1
+        max_dispatched_sid: 0
+        next_inbox_seq: 1
+        inbox_prefix: inbox_prefix.clone()
+        subs: Map.new<u64, Subscription>()
+        pending_requests: Map.new<u64, PendingRequest>()
+    }
+}
+
+pub fn ClientSession.state(s: ClientSession) -> SessionState {
+    s.state
+}
+
+pub fn ClientSession.max_payload(s: ClientSession) -> u64 {
+    s.effective_max_payload
+}
+
+pub fn ClientSession.headers_enabled(s: ClientSession) -> bool {
+    s.headers_enabled
+}
+
+pub fn ClientSession.subscription_count(s: ClientSession) -> u64 {
+    s.subs.len()
+}
+
+pub fn ClientSession.pending_request_count(s: ClientSession) -> u64 {
+    s.pending_requests.len()
+}
+
+pub fn ClientSession.outbound_len(s: ClientSession) -> u64 {
+    s.outbound.len()
+}
+
+pub fn ClientSession.deferred_unsub_count(s: ClientSession) -> u64 {
+    s.deferred_unsubs.len()
+}
+
+pub fn ClientSession.pending_pong_count(s: ClientSession) -> u64 {
+    s.pending_pongs
+}
+
+/// Returns `true` if any outbound bytes, keepalive `PONG`s, or deferred `UNSUB`s await `take_outbound()`.
+pub fn ClientSession.has_pending_output(s: ClientSession) -> bool {
+    s.outbound.len() > 0 || s.pending_pongs > 0 || !s.deferred_unsubs.is_empty()
+}
+
+priv fn check_outbound_space(s: ClientSession, needed: u64) fails { Error } {
+    let cur = s.outbound.len()
+    if needed > s.config.max_outbound_bytes || cur > s.config.max_outbound_bytes - needed {
+        fail .OutboundFull { needed: needed, max: s.config.max_outbound_bytes }
+    }
+}
+
+priv fn push_outbound(mut s: ClientSession, bytes: [u8]) fails { Error } {
+    check_outbound_space(s, bytes.len())?
+    s.outbound.push_bytes(bytes)
+}
+
+priv fn queue_connect_and_ping(mut s: ClientSession) fails { Error } {
+    let wire_opts = s.opts.clone()
+    wire_opts.headers = s.headers_enabled
+    wire_opts.no_responders = s.no_responders_enabled
+    let conn_frame = encode_connect(wire_opts)?
+    let ping_frame = encode_ping()
+    let total = conn_frame.len() + ping_frame.len()
+    check_outbound_space(s, total)?
+    s.outbound.push_bytes(conn_frame.view_of())
+    s.outbound.push_bytes(ping_frame.view_of())
+    s.state = .HandshakeQueued
+}
+
+/// Confirm to the session that the host transport has completed TLS negotiation and peer
+/// verification. Verifies clean parser epoch isolation, resets the parser with negotiated
+/// payload limits, queues `CONNECT` + handshake `PING`, and transitions to `HandshakeQueued`.
+pub fn ClientSession.mark_tls_established(mut s: ClientSession) fails { Error } {
+    if s.state != .AwaitTlsUpgrade {
+        fail .InvalidState("session is not awaiting TLS upgrade")
+    }
+    if s.eof_received {
+        s.close()
+        fail .InvalidState("cannot complete TLS upgrade after transport EOF")
+    }
+    if s.parser.unread_bytes() > 0 {
+        s.close()
+        fail .ProtocolError("residual plaintext bytes present at TLS boundary")
+    }
+    s.parser.reset()
+    s.parser.clamp_max_payload(s.effective_max_payload) catch {
+        e => {
+            s.close()
+            fail e
+        }
+    }
+    s.transport_is_tls = true
+    queue_connect_and_ping(mut s) catch {
+        e => {
+            s.close()
+            fail e
+        }
+    }
+}
+
+/// Explicitly abort/close the session, clearing outbound bytes, deferred cleanup, parser state,
+/// active subscriptions, pending requests, and retained credentials.
+pub fn ClientSession.close(mut s: ClientSession) {
+    s.state = .Closed
+    s.outbound = std.bytes.Bytes.new()
+    s.deferred_unsubs = []
+    s.pending_pongs = 0
+    s.parser.reset()
+    s.subs = Map.new<u64, Subscription>()
+    s.pending_requests = Map.new<u64, PendingRequest>()
+    s.opts.user = .None
+    s.opts.auth_token = .None
+    s.opts.pass = .None
+    s.opts.jwt = .None
+    s.opts.sig = .None
+}
+
+/// Signal transport EOF to the session. Complete buffered frames may still be drained via
+/// `next_event()` before EOF is finalized; once drained, any partial frame fails with `.TruncatedFrame`.
+pub fn ClientSession.mark_eof(mut s: ClientSession) {
+    s.eof_received = true
+}
+
+/// Drain all queued outbound wire bytes to send over the transport socket.
+/// Wire order:
+/// 1. Pending keepalive `PONG` responses (separated from application outbound quota).
+/// 2. Ordinary queued outbound frames (`CONNECT`, `SUB`, `PUB`, `HPUB`, `UNSUB`).
+/// 3. Deferred request `UNSUB` cleanup frames (strictly AFTER `s.outbound` so every `SUB`
+///    always precedes its corresponding unconditional `UNSUB`).
+/// Advances `HandshakeQueued` → `AwaitHandshakeResponse` once the handshake bytes are drained.
+pub fn ClientSession.take_outbound(mut s: ClientSession) -> Vec<u8> {
+    if s.state == .Closed {
+        return []
+    }
+    let cap = s.outbound.len() + s.deferred_unsubs.len() * 28 + s.pending_pongs * 6
+    let out = Vec.with_capacity<u8>(cap)
+    if s.pending_pongs > 0 {
+        let pong = encode_pong()
+        for _ in 0..s.pending_pongs {
+            for b in pong.view_of() {
+                out.push(b)
+            }
+        }
+        s.pending_pongs = 0
+    }
+    for b in s.outbound.view_of() {
+        out.push(b)
+    }
+    s.outbound = std.bytes.Bytes.new()
+    if s.next_sid > 1 && s.next_sid - 1 > s.max_dispatched_sid {
+        let ingress_watermark = s.parser.total_fed_bytes()
+        for sid in (s.max_dispatched_sid + 1)..s.next_sid {
+            if s.subs.lookup(sid) is .Some(sub) {
+                let updated = sub
+                updated.dispatched_at_byte = .Some(ingress_watermark)
+                s.subs.insert(sid, updated)
+            }
+        }
+        s.max_dispatched_sid = s.next_sid - 1
+    }
+    if !s.deferred_unsubs.is_empty() {
+        for sid in s.deferred_unsubs {
+            let f_res = try { encode_unsub(sid, .None)? }
+            if f_res is .Ok(frame) {
+                for b in frame.view_of() {
+                    out.push(b)
+                }
+            }
+        }
+        s.deferred_unsubs = []
+    }
+    if s.state == .HandshakeQueued && !out.is_empty() {
+        s.state = .AwaitHandshakeResponse
+    }
+    out
+}
+
+/// Feed raw inbound bytes from the transport socket.
+/// Rejected while `Closed`, after `mark_eof()`, while `AwaitTlsUpgrade`, or while `HandshakeQueued`
+/// (ensuring an explicit inbound epoch boundary after `take_outbound()` drains `CONNECT` + `PING`).
+pub fn ClientSession.feed_inbound(mut s: ClientSession, chunk: [u8]) fails { Error } {
+    if s.state == .Closed {
+        fail .InvalidState("session is closed")
+    }
+    if s.eof_received {
+        fail .InvalidState("cannot feed inbound bytes after EOF")
+    }
+    if s.state == .AwaitTlsUpgrade {
+        fail .InvalidState("cannot feed NATS bytes while awaiting TLS upgrade")
+    }
+    if s.state == .HandshakeQueued {
+        fail .InvalidState("drain handshake bytes via take_outbound() before feeding response bytes")
+    }
+    s.parser.feed(chunk) catch {
+        e => {
+            s.close()
+            fail e
+        }
+    }
+}
+
+/// Queue a `PUB` frame into the outbound buffer (preflights outbound capacity before allocation).
+pub fn ClientSession.publish(
+    mut s: ClientSession,
+    subject: str,
+    reply_to: Option<str>,
+    payload: [u8],
+) fails { Error } {
+    if s.state != .Connected || s.eof_received {
+        fail .InvalidState("cannot publish before handshake or after EOF")
+    }
+    validate_pub_subject(subject)?
+    if reply_to is .Some(rt) {
+        validate_pub_subject(rt)?
+    }
+    if payload.len() > s.effective_max_payload {
+        fail .PayloadTooLarge { size: payload.len(), max: s.effective_max_payload }
+    }
+    let wire_len = pub_wire_len(subject, reply_to, payload.len())
+    check_outbound_space(s, wire_len)?
+    let frame = encode_pub(subject, reply_to, payload, s.effective_max_payload)?
+    push_outbound(mut s, frame.view_of())?
+}
+
+/// Queue an `HPUB` frame (with `NATS/1.0` headers) into the outbound buffer (preflights outbound capacity).
+pub fn ClientSession.publish_with_headers(
+    mut s: ClientSession,
+    subject: str,
+    reply_to: Option<str>,
+    headers: Headers,
+    payload: [u8],
+) fails { Error } {
+    if s.state != .Connected || s.eof_received {
+        fail .InvalidState("cannot publish before handshake or after EOF")
+    }
+    if !s.headers_enabled {
+        fail .InvalidState("NATS headers were not negotiated on this session")
+    }
+    validate_pub_subject(subject)?
+    if reply_to is .Some(rt) {
+        validate_pub_subject(rt)?
+    }
+    if payload.len() > s.effective_max_payload {
+        fail .PayloadTooLarge { size: payload.len(), max: s.effective_max_payload }
+    }
+    // Encode bounded header block first, then preflight exact total wire length before payload copy.
+    let hdr_bytes = encode_headers(headers)?
+    if hdr_bytes.len() > s.effective_max_payload || payload.len() > s.effective_max_payload - hdr_bytes.len() {
+        fail .PayloadTooLarge { size: hdr_bytes.len() + payload.len(), max: s.effective_max_payload }
+    }
+    let exact_wire = hpub_wire_len(subject, reply_to, hdr_bytes.len(), payload.len())
+    check_outbound_space(s, exact_wire)?
+    let frame = encode_hpub(subject, reply_to, headers, payload, s.effective_max_payload)?
+    push_outbound(mut s, frame.view_of())?
+}
+
+/// Subscribe to `subject` (with optional `queue_group`), returning the assigned `sid`.
+/// Transactional: on any validation or outbound-capacity error, no SID or state is mutated.
+pub fn ClientSession.subscribe(
+    mut s: ClientSession,
+    subject: str,
+    queue_group: Option<str> = .None,
+) -> u64 fails { Error } {
+    if s.state != .Connected || s.eof_received {
+        fail .InvalidState("cannot subscribe before handshake or after EOF")
+    }
+    if s.subs.len() >= s.config.max_subscriptions {
+        fail .LimitExceeded("max_subscriptions reached")
+    }
+    if s.next_sid == std.u64.MAX {
+        fail .LimitExceeded("SID counter exhausted")
+    }
+    let sid = s.next_sid
+    let frame = encode_sub(subject, queue_group, sid)?
+    push_outbound(mut s, frame.view_of())?
+    s.next_sid += 1
+    s.subs.insert(sid, Subscription {
+        sid: sid
+        subject: subject.clone()
+        queue_group: queue_group.clone()
+        delivered: 0
+        max_msgs: .None
+        dispatched_at_byte: .None
+    })
+    sid
+}
+
+/// Unsubscribe `sid` immediately (`.None` or `.Some(0)`) or after `max_msgs` total lifetime
+/// deliveries for that subscription. Refuses request-owned SIDs (use `cancel_request()`).
+pub fn ClientSession.unsubscribe(mut s: ClientSession, sid: u64, max_msgs: Option<u64> = .None) fails { Error } {
+    if s.state != .Connected || s.eof_received {
+        fail .InvalidState("cannot unsubscribe before handshake or after EOF")
+    }
+    if s.pending_requests.lookup(sid) is .Some(_) {
+        fail .InvalidState("cannot modify request-owned subscription; use cancel_request()")
+    }
+    let .Some(sub) = s.subs.lookup(sid) else { fail .UnknownSid(sid) }
+    let frame = encode_unsub(sid, max_msgs)?
+    push_outbound(mut s, frame.view_of())?
+    match max_msgs {
+        .None => {
+            s.subs.remove(sid)
+            ()
+        }
+        .Some(limit) => {
+            if limit <= sub.delivered {
+                s.subs.remove(sid)
+            } else {
+                let updated = sub
+                updated.max_msgs = .Some(limit)
+                s.subs.insert(sid, updated)
+            }
+            ()
+        }
+    }
+}
+
+/// Start a request-reply exchange atomically: preflights limits and outbound capacity, encodes
+/// `SUB`, `UNSUB sid 1`, and `PUB`, and only then commits counters, maps, and outbound bytes.
+pub fn ClientSession.request(
+    mut s: ClientSession,
+    subject: str,
+    payload: [u8],
+    deadline_ms: Option<u64> = .None,
+) -> RequestHandle fails { Error } {
+    if s.state != .Connected || s.eof_received {
+        fail .InvalidState("cannot start request before handshake or after EOF")
+    }
+    if s.pending_requests.len() >= s.config.max_pending_requests {
+        fail .LimitExceeded("max_pending_requests reached")
+    }
+    if s.subs.len() >= s.config.max_subscriptions {
+        fail .LimitExceeded("max_subscriptions reached")
+    }
+    if s.next_sid == std.u64.MAX || s.next_inbox_seq == std.u64.MAX {
+        fail .LimitExceeded("request/SID counter exhausted")
+    }
+    validate_pub_subject(subject)?
+    if payload.len() > s.effective_max_payload {
+        fail .PayloadTooLarge { size: payload.len(), max: s.effective_max_payload }
+    }
+    let sid = s.next_sid
+    let seq = s.next_inbox_seq
+    let inbox = "${s.inbox_prefix}.$seq"
+    validate_pub_subject(inbox)?
+
+    // Preflight exact combined SUB + UNSUB + PUB wire length before allocating payload frame.
+    let exact_total = sub_unsub_wire_len(inbox, sid) + pub_wire_len(subject, .Some(inbox.clone()), payload.len())
+    check_outbound_space(s, exact_total)?
+
+    let sub_f = encode_sub(inbox, .None, sid)?
+    let unsub_f = encode_unsub(sid, .Some(1))?
+    let pub_f = encode_pub(subject, .Some(inbox.clone()), payload, s.effective_max_payload)?
+    let total_bytes = sub_f.len() + unsub_f.len() + pub_f.len()
+    check_outbound_space(s, total_bytes)?
+
+    s.next_sid += 1
+    s.next_inbox_seq += 1
+    s.outbound.push_bytes(sub_f.view_of())
+    s.outbound.push_bytes(unsub_f.view_of())
+    s.outbound.push_bytes(pub_f.view_of())
+    s.subs.insert(sid, Subscription {
+        sid: sid
+        subject: inbox.clone()
+        queue_group: .None
+        delivered: 0
+        max_msgs: .Some(1)
+        dispatched_at_byte: .None
+    })
+    s.pending_requests.insert(sid, PendingRequest {
+        sid: sid
+        inbox: inbox.clone()
+        deadline_ms: deadline_ms
+    })
+    RequestHandle { sid: sid, inbox: inbox }
+}
+
+/// Cancel an in-flight request by handle, cleaning up local tracking and queuing immediate `UNSUB`
+/// (or deferring it to priority flush on the next `take_outbound()` if the outbound buffer is full).
+pub fn ClientSession.cancel_request(mut s: ClientSession, handle: RequestHandle) fails { Error } {
+    let .Some(req) = s.pending_requests.lookup(handle.sid) else {
+        fail .UnknownSid(handle.sid)
+    }
+    if req.inbox != handle.inbox {
+        fail .UnknownSid(handle.sid)
+    }
+    s.pending_requests.remove(handle.sid)
+    s.subs.remove(handle.sid)
+    if s.state == .Connected {
+        let frame = encode_unsub(handle.sid, .None)?
+        let pushed = try { push_outbound(mut s, frame.view_of())? }
+        if pushed is .Err(_) {
+            s.deferred_unsubs.push(handle.sid)
+        }
+    }
+}
+
+/// Expire all pending requests whose `deadline_ms <= now_ms` (sans-I/O caller-driven clock).
+/// Guarantees server-side `UNSUB` cleanup: queues `UNSUB` immediately when outbound capacity permits,
+/// or records the SID in `deferred_unsubs` for priority emission on the next `take_outbound()`.
+pub fn ClientSession.expire_requests(mut s: ClientSession, now_ms: u64) -> Vec<RequestHandle> {
+    let expired: Vec<RequestHandle> = []
+    for sid in s.pending_requests.keys() {
+        if s.pending_requests.lookup(sid) is .Some(req) {
+            if req.deadline_ms is .Some(dl) {
+                if now_ms >= dl {
+                    expired.push(RequestHandle { sid: sid, inbox: req.inbox.clone() })
+                }
+            }
+        }
+    }
+    for h in expired {
+        s.pending_requests.remove(h.sid)
+        s.subs.remove(h.sid)
+        if s.state == .Connected {
+            let unsub_res = try {
+                let frame = encode_unsub(h.sid, .None)?
+                push_outbound(mut s, frame.view_of())?
+            }
+            if unsub_res is .Err(_) {
+                s.deferred_unsubs.push(h.sid)
+            }
+        }
+    }
+    expired
+}
+
+/// Queue a `PING\r\n` keepalive frame (requires `Connected` state and outbound capacity).
+pub fn ClientSession.ping(mut s: ClientSession) fails { Error } {
+    if s.state != .Connected || s.eof_received {
+        fail .InvalidState("cannot send PING before handshake or after EOF")
+    }
+    let f = encode_ping()
+    push_outbound(mut s, f.view_of())?
+}
+
+priv fn negotiate_initial_info(mut s: ClientSession, info: ServerInfo) fails { Error } {
+    if info.max_payload == 0 {
+        fail .ProtocolError("server INFO advertised max_payload == 0")
+    }
+    let next_max = if info.max_payload < s.config.max_payload {
+        info.max_payload
+    } else {
+        s.config.max_payload
+    }
+    s.effective_max_payload = next_max
+    s.parser.clamp_max_payload(next_max)?
+    s.headers_enabled = s.opts.headers && info.headers
+    s.no_responders_enabled = s.opts.no_responders && s.headers_enabled
+    s.server_info = .Some(info.clone())
+}
+
+priv fn apply_async_info(mut s: ClientSession, patch: ServerInfoPatch) -> ServerInfo fails { Error } {
+    // Reject newly asserted TLS requirement on a plaintext connection.
+    if patch.tls_required == .Some(true) && !s.transport_is_tls {
+        fail .TlsRequired
+    }
+    if patch.max_payload is .Some(mp) {
+        if mp == 0 {
+            fail .ProtocolError("async INFO advertised max_payload == 0")
+        }
+        if mp < s.effective_max_payload {
+            s.effective_max_payload = mp
+            s.parser.clamp_max_payload(mp)?
+        }
+    }
+    let merged = match s.server_info {
+        .Some(base) => {
+            let m = merge_server_info(base, patch)
+            // Keep negotiated connection-scoped headers capability immutable to prevent contradictions.
+            m.headers = base.headers
+            m
+        }
+        .None => merge_server_info(ServerInfo {}, patch)
+    }
+    s.server_info = .Some(merged.clone())
+    merged
+}
+
+/// Process the next decoded server frame with explicit scheduling (`PollResult`):
+/// - Returns `.Event(ev)` when an application/lifecycle event is ready.
+/// - Returns `.NeedInput` when more socket bytes (or `mark_tls_established()`) are needed.
+/// - Returns `.Yield` if `MAX_INTERNAL_STEPS_PER_CALL` internal frames were processed so callers
+///   re-poll without waiting on the socket.
+/// - Returns `.Closed` when the session is closed (finalizing EOF cleanly once complete frames drain).
+pub fn ClientSession.next_event(mut s: ClientSession) -> PollResult fails { Error } {
+    if s.state == .Closed {
+        return .Closed
+    }
+    if s.state == .AwaitTlsUpgrade {
+        if s.eof_received {
+            s.close()
+            return .Closed
+        }
+        return .NeedInput
+    }
+    if s.state == .HandshakeQueued {
+        if s.eof_received {
+            s.close()
+            return .Closed
+        }
+        return .NeedOutput
+    }
+    if s.pending_pongs >= MAX_PENDING_PONGS {
+        return .NeedOutput
+    }
+    let steps: u64 = 0
+    while steps < MAX_INTERNAL_STEPS_PER_CALL {
+        steps += 1
+        let op_opt = s.parser.next_frame() catch {
+            e => {
+                s.close()
+                fail e
+            }
+        }
+        let .Some(op) = op_opt else {
+            if s.eof_received {
+                let eof_res = try { s.parser.finish_eof()? }
+                s.close()
+                match eof_res {
+                    .Ok(_) => return .Closed
+                    .Err(e) => fail e
+                }
+            }
+            return .NeedInput
+        }
+        match op {
+            .Ping => {
+                if s.state == .AwaitInfo || s.state == .AwaitTlsUpgrade {
+                    s.close()
+                    fail .ProtocolError("received PING before CONNECT")
+                }
+                s.pending_pongs += 1
+                if s.pending_pongs >= MAX_PENDING_PONGS {
+                    return .NeedOutput
+                }
+            }
+            .Pong => {
+                if s.state == .HandshakeQueued {
+                    s.close()
+                    fail .ProtocolError("premature PONG received before CONNECT/PING was drained")
+                }
+                if s.state == .AwaitHandshakeResponse {
+                    s.state = .Connected
+                    let .Some(info) = s.server_info else {
+                        s.close()
+                        fail .InvalidState("missing server info during handshake")
+                    }
+                    return .Event(.Connected(info.clone()))
+                }
+                if s.state != .Connected {
+                    s.close()
+                    fail .ProtocolError("unexpected PONG before CONNECT")
+                }
+                return .Event(.Pong)
+            }
+            .Ok => {
+                if s.state == .AwaitInfo || s.state == .AwaitTlsUpgrade {
+                    s.close()
+                    fail .ProtocolError("unexpected +OK before CONNECT")
+                }
+            }
+            .Err(msg) => {
+                let fatal = s.state != .Connected || !is_recoverable_server_error(msg)
+                if fatal {
+                    s.close()
+                }
+                return .Event(.ServerError { message: sanitize_diagnostic(msg, 256), fatal: fatal })
+            }
+            .Info(info, patch) => {
+                if s.state == .AwaitInfo {
+                    negotiate_initial_info(mut s, info) catch {
+                        e => {
+                            s.close()
+                            fail e
+                        }
+                    }
+                    let creds_need_tls = s.opts.has_credentials() && !s.config.allow_plaintext_credentials
+                    let needs_tls = info.tls_required || s.opts.tls_required || creds_need_tls
+                    if needs_tls && !s.transport_is_tls {
+                        if s.parser.unread_bytes() > 0 {
+                            s.close()
+                            fail .ProtocolError("unexpected plaintext bytes after TLS-requiring INFO")
+                        }
+                        s.state = .AwaitTlsUpgrade
+                        return .Event(.TlsUpgradeRequired(info))
+                    }
+                    if s.parser.unread_bytes() > 0 {
+                        s.close()
+                        fail .ProtocolError("unexpected bytes trailing initial INFO before handshake drained")
+                    }
+                    queue_connect_and_ping(mut s) catch {
+                        e => {
+                            s.close()
+                            fail e
+                        }
+                    }
+                    return .NeedOutput
+                } else if s.state == .Connected {
+                    let merged = apply_async_info(mut s, patch) catch {
+                        e => {
+                            s.close()
+                            fail e
+                        }
+                    }
+                    return .Event(.InfoUpdated(merged))
+                } else {
+                    s.close()
+                    fail .ProtocolError("unexpected INFO during handshake transition")
+                }
+            }
+            .Msg(m) => {
+                if s.state != .Connected {
+                    s.close()
+                    fail .ProtocolError("received MSG before handshake confirmed")
+                }
+                if deliver_message(mut s, move m)? is .Some(ev) {
+                    return .Event(ev)
+                }
+            }
+            .HMsg(m) => {
+                if s.state != .Connected {
+                    s.close()
+                    fail .ProtocolError("received HMSG before handshake confirmed")
+                }
+                if !s.headers_enabled {
+                    s.close()
+                    fail .ProtocolError("received HMSG when headers were not negotiated")
+                }
+                if deliver_message(mut s, move m)? is .Some(ev) {
+                    return .Event(ev)
+                }
+            }
+        }
+    }
+    .Yield
+}
+
+priv fn deliver_message(mut s: ClientSession, move m: Message) -> Option<SessionEvent> fails { Error } {
+    if m.sid == 0 {
+        s.close()
+        fail .ProtocolError("message SID must be >= 1")
+    }
+    if m.sid > s.max_dispatched_sid {
+        s.close()
+        fail .ProtocolError("message received for undispatched SID")
+    }
+    let .Some(sub) = s.subs.lookup(m.sid) else {
+        // Monotonic SID invariant: SIDs in 1..s.next_sid were previously allocated & retired.
+        if m.sid < s.next_sid {
+            return .None
+        }
+        fail .UnknownSid(m.sid)
+    }
+    if sub.dispatched_at_byte is .Some(disp_byte) {
+        if s.parser.last_frame_start_byte() < disp_byte {
+            s.close()
+            fail .ProtocolError("message ingress preceded subscription dispatch")
+        }
+    } else {
+        s.close()
+        fail .ProtocolError("message received for undispatched subscription")
+    }
+
+    let req_opt = s.pending_requests.lookup(m.sid)
+    if req_opt is .Some(req) {
+        // Request-owned subscriptions are strictly one-shot: consume unconditionally.
+        s.subs.remove(m.sid)
+        s.pending_requests.remove(m.sid)
+        let handle = RequestHandle { sid: req.sid, inbox: req.inbox }
+        if s.no_responders_enabled && m.headers.status_code == .Some(503u16) && m.payload.is_empty() {
+            return .Some(.NoResponders(handle))
+        }
+        return .Some(.Reply { request: handle, message: m })
+    }
+
+    let next_delivered = sub.delivered + 1
+    let exhausted = match sub.max_msgs {
+        .Some(lim) => next_delivered >= lim
+        .None => false
+    }
+    if exhausted {
+        s.subs.remove(m.sid)
+    } else {
+        let updated = sub
+        updated.delivered = next_delivered
+        s.subs.insert(m.sid, updated)
+    }
+    .Some(.Message(m))
+}
