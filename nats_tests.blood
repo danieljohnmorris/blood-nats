@@ -489,3 +489,18 @@ test "Security audit regressions: tls_verify enforcement, undrained request canc
     let edge_sess = try { ClientSession.new(edge_opts, "_INBOX.edge_001")? }
     assert(edge_sess is .Err(.InvalidConfig(_)))
 }
+
+test "property: NATS subject matching laws (reflexivity, wildcard '*', tail '>')" {
+    verify.property(seed: 202607, trials: 150) { mut t =>
+        let toks = ["orders", "eu", "us", "created", "v1", "v2"]
+        let a = toks[t.pick(6)]
+        let b = toks[t.pick(6)]
+        let c = toks[t.pick(6)]
+        let subj = "$a.$b.$c"
+        let exact = match_subject(subj, subj)
+        let star_mid = match_subject("$a.*.$c", subj)
+        let gt_tail = match_subject("$a.>", subj)
+        let star_mismatch = !match_subject("$a.*", subj)
+        exact && star_mid && gt_tail && star_mismatch
+    }
+}

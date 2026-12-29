@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.1.2 — 2026-12-29
+
+### Added
+- **Property-based verification (`pkg/verify`):** Added 150-trial NATS subject-matching property tests verifying exact reflexivity, `*` single-token wildcard, and `>` multi-token tail laws (8/8 tests).
+
 ## v0.1.1 — 2026-12-29
 
 ### Security
