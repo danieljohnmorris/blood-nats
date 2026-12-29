@@ -226,8 +226,8 @@ test "TLS parser isolation, credential-by-default TLS, premature PONG, and async
 }
 
 test "deferred UNSUB on full outbound, PollResult Yield, request ownership, and EOF drain" {
-    // R3-H01: expire_requests BEFORE draining the request batch under full outbound buffer
-    // MUST emit SUB before UNSUB (deferred_unsubs strictly after s.outbound)!
+    // Dispatched request expired under 100% full outbound buffer MUST defer UNSUB and emit it
+    // cleanly on next take_outbound() alongside PONGs and queued publishes!
     let small_out = SessionConfig {
         max_payload: 1024
         max_inbound_buffer: min_buffer_for_payload(1024)?
@@ -240,15 +240,17 @@ test "deferred UNSUB on full outbound, PollResult Yield, request ownership, and 
     let bad_unsub = try { s.unsubscribe(req.sid, .Some(2))? }
     assert(bad_unsub is .Err(.InvalidState(_)))
 
-    // Fill remaining outbound capacity to the exact byte (4160/4160: 70 + 3*1021 + 1027 = 4160).
-    let c1 = Vec.with_capacity<u8>(1002)
-    for _ in 0..1002 { c1.push(65) }
+    // Dispatch the request onto the wire first so it is genuinely in-flight on the server.
+    let req_wire = s.take_outbound()
+    assert(!req_wire.is_empty())
+
+    // Fill remaining outbound capacity to the exact byte (4160/4160: 4 * 1040 = 4160).
+    let c1 = Vec.with_capacity<u8>(1021)
+    for _ in 0..1021 { c1.push(65) }
     s.publish("fill.1", .None, c1.view_of())?
     s.publish("fill.2", .None, c1.view_of())?
     s.publish("fill.3", .None, c1.view_of())?
-    let c4 = Vec.with_capacity<u8>(1008)
-    for _ in 0..1008 { c4.push(65) }
-    s.publish("fill.4", .None, c4.view_of())?
+    s.publish("fill.4", .None, c1.view_of())?
     assert(s.outbound_len() == 4160)
 
     // R3-H03 / R4-M01: server PING at 100% full (0 bytes remaining) outbound queue does NOT abort!
@@ -258,7 +260,7 @@ test "deferred UNSUB on full outbound, PollResult Yield, request ownership, and 
     assert(s.pending_pong_count() == 1)
     assert(s.has_pending_output())
 
-    // Expire the undrained request: outbound is 100% full, so UNSUB defers and MUST follow SUB on wire!
+    // Expire the dispatched request: outbound is 100% full, so UNSUB defers and drains on take_outbound()!
     let expired = s.expire_requests(1000)
     assert(expired.len() == 1)
     assert(s.deferred_unsub_count() == 1)
@@ -269,7 +271,7 @@ test "deferred UNSUB on full outbound, PollResult Yield, request ownership, and 
     let db = std.bytes.Bytes.new()
     db.push_bytes(drained.view_of())
     let ds = db.to_str()?
-    assert(ds.starts_with("PONG\r\nSUB _INBOX.exp_001.1 1\r\n"))
+    assert(ds.starts_with("PONG\r\nPUB fill.1 1021\r\n"))
     assert(ds.ends_with("UNSUB 1\r\n"))
 
     // R4-H01: undispatched request SID MUST NOT complete before take_outbound()!
@@ -408,4 +410,82 @@ test "JetStream PubAck validation, error precedence, and consumer acks" {
     assert(JsAck.Nak.as_bytes() == std.bytes.of_str("-NAK"))
     assert(JsAck.InProgress.as_bytes() == std.bytes.of_str("+WPI"))
     assert(JsAck.Term.as_bytes() == std.bytes.of_str("+TERM"))
+}
+
+test "Security audit regressions: tls_verify enforcement, undrained request cancel/expire excision, unsubscribe limit increase, UNSUB i64.MAX, EOF guard, CONNECT worst-case precheck" {
+    // 1a. High: Initial INFO with tls_verify: true (even when tls_required: false) MUST require TLS!
+    let s_tv = ClientSession.new(ConnectOpts {}, "_INBOX.tv_001")?
+    s_tv.feed_inbound(std.bytes.of_str("INFO {\"server_id\":\"S1\",\"tls_required\":false,\"tls_verify\":true,\"max_payload\":1048576}\r\n").view_of())?
+    assert(s_tv.next_event()? is .Event(.TlsUpgradeRequired(_)))
+    assert(s_tv.state() == .AwaitTlsUpgrade)
+    assert(s_tv.take_outbound().is_empty())
+
+    // 1b. High: Async INFO asserting tls_verify: true on plaintext MUST fail with TlsRequired and close!
+    let s_atv = make_connected_session(ConnectOpts {}, "_INBOX.atv_001")?
+    s_atv.feed_inbound(std.bytes.of_str("INFO {\"tls_verify\":true}\r\n").view_of())?
+    let atv_err = try { s_atv.next_event()? }
+    assert(atv_err is .Err(.TlsRequired))
+    assert(s_atv.state() == .Closed)
+
+    // 2a. High: Cancelling or expiring an undrained request MUST excise its queued SUB+UNSUB+PUB batch!
+    let s_exc = make_connected_session(ConnectOpts {}, "_INBOX.exc_001")?
+    let r_cancel = s_exc.request("svc.mutate", std.bytes.of_str("danger").view_of(), .None)?
+    assert(s_exc.outbound_len() > 0)
+    s_exc.cancel_request(r_cancel)?
+    assert(s_exc.outbound_len() == 0)
+    assert(s_exc.deferred_unsub_count() == 0)
+    assert(s_exc.pending_request_count() == 0)
+    assert(s_exc.subscription_count() == 0)
+    assert(s_exc.take_outbound().is_empty())
+
+    let r_exp = s_exc.request("svc.expire", std.bytes.of_str("payload").view_of(), .Some(500))?
+    let expired = s_exc.expire_requests(500)
+    assert(expired.len() == 1 && expired[0] == r_exp)
+    assert(s_exc.outbound_len() == 0)
+    assert(s_exc.deferred_unsub_count() == 0)
+    assert(s_exc.take_outbound().is_empty())
+
+    // 2b. High: cancel_request / expire_requests after mark_eof() MUST NOT queue outbound UNSUB!
+    let s_eof = make_connected_session(ConnectOpts {}, "_INBOX.eof_req_001")?
+    let r_eof1 = s_eof.request("svc.a", [], .Some(100))?
+    let r_eof2 = s_eof.request("svc.b", [], .None)?
+    let _ = s_eof.take_outbound()
+    s_eof.mark_eof()
+    let exp_eof = s_eof.expire_requests(100)
+    assert(exp_eof.len() == 1 && exp_eof[0] == r_eof1)
+    s_eof.cancel_request(r_eof2)?
+    assert(s_eof.outbound_len() == 0)
+    assert(s_eof.deferred_unsub_count() == 0)
+
+    // 2c. High: unsubscribe MUST reject increasing an existing max_msgs limit!
+    let s_sub = make_connected_session(ConnectOpts {}, "_INBOX.sub_lim_001")?
+    let sid = s_sub.subscribe("events.>")?
+    let _ = s_sub.take_outbound()
+    s_sub.unsubscribe(sid, .Some(5))?
+    // Raising limit 5 -> 10 must fail with InvalidState.
+    assert((try { s_sub.unsubscribe(sid, .Some(10))? }) is .Err(.InvalidState(_)))
+    // Lowering limit 5 -> 2 is allowed.
+    s_sub.unsubscribe(sid, .Some(2))?
+    // Immediate unsubscribe is allowed.
+    s_sub.unsubscribe(sid, .None)?
+    assert(s_sub.subscription_count() == 0)
+
+    // 2d. Med: encode_unsub rejects max_msgs > i64.MAX and accepts i64.MAX.
+    let ok_unsub = encode_unsub(1, .Some(std.i64.MAX.to_u64()))?
+    assert(!ok_unsub.is_empty())
+    let bad_unsub_ovf = try { encode_unsub(1, .Some(std.i64.MAX.to_u64() + 1))? }
+    assert(bad_unsub_ovf is .Err(.InvalidConfig(_)))
+
+    // 3. Low: CONNECT worst-case precheck rejects opts that only fit when headers/no_responders are true!
+    let base_opts = ConnectOpts { headers: true, no_responders: true, name: "" }
+    let base_len = encode_connect(base_opts)?.len() - 2 // exclude \r\n
+    // Pad `name` so `CONNECT <json>` with true/true is exactly MAX_CONTROL_LINE_BYTES (4096),
+    // which would become 4098 bytes if negotiated down to headers=false, no_responders=false!
+    let pad_len = MAX_CONTROL_LINE_BYTES - base_len
+    let pad_buf = std.bytes.Bytes.with_capacity(pad_len)
+    for _ in 0..pad_len { pad_buf.push_byte(97) }
+    let edge_opts = ConnectOpts { headers: true, no_responders: true, name: pad_buf.to_str()? }
+    assert(encode_connect(edge_opts)?.len() == MAX_CONTROL_LINE_BYTES + 2)
+    let edge_sess = try { ClientSession.new(edge_opts, "_INBOX.edge_001")? }
+    assert(edge_sess is .Err(.InvalidConfig(_)))
 }

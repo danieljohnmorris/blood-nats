@@ -75,6 +75,12 @@ priv struct PendingRequest {
     deadline_ms: Option<u64>,
 }
 
+@derive(Eq)
+priv struct OutboundItem {
+    request_sid: Option<u64>,
+    bytes: Vec<u8>,
+}
+
 /// High-level event surfaced to the caller when processing inbound NATS frames.
 @derive(Eq)
 pub enum SessionEvent {
@@ -280,7 +286,8 @@ pub struct ClientSession {
     priv headers_enabled: bool,
     priv no_responders_enabled: bool,
     priv parser: Parser,
-    priv outbound: std.bytes.Bytes,
+    priv outbound: Vec<OutboundItem>,
+    priv outbound_bytes: u64,
     priv deferred_unsubs: Vec<u64>,
     priv pending_pongs: u64,
     priv next_sid: u64,
@@ -305,8 +312,13 @@ pub fn ClientSession.new(
     inbox_prefix: str,
     config: SessionConfig = SessionConfig {},
 ) -> ClientSession fails { Error } {
-    // Prevalidate CONNECT encoding & size up front so post-TLS transition cannot fail on oversized opts.
+    // Prevalidate CONNECT encoding & worst-case negotiated size (headers=false, no_responders=false)
+    // up front so post-TLS transition cannot fail on oversized opts.
     let _precheck = encode_connect(opts)?
+    let worst_opts = opts.clone()
+    worst_opts.headers = false
+    worst_opts.no_responders = false
+    let _precheck_worst = encode_connect(worst_opts)?
     validate_pub_subject(inbox_prefix)?
     if inbox_prefix.len() > MAX_SUBJECT_BYTES - 24 {
         fail .InvalidConfig("inbox_prefix too long to append request sequence")
@@ -329,7 +341,8 @@ pub fn ClientSession.new(
         headers_enabled: false
         no_responders_enabled: false
         parser: parser
-        outbound: std.bytes.Bytes.new()
+        outbound: []
+        outbound_bytes: 0
         deferred_unsubs: []
         pending_pongs: 0
         next_sid: 1
@@ -362,7 +375,7 @@ pub fn ClientSession.pending_request_count(s: ClientSession) -> u64 {
 }
 
 pub fn ClientSession.outbound_len(s: ClientSession) -> u64 {
-    s.outbound.len()
+    s.outbound_bytes
 }
 
 pub fn ClientSession.deferred_unsub_count(s: ClientSession) -> u64 {
@@ -375,11 +388,11 @@ pub fn ClientSession.pending_pong_count(s: ClientSession) -> u64 {
 
 /// Returns `true` if any outbound bytes, keepalive `PONG`s, or deferred `UNSUB`s await `take_outbound()`.
 pub fn ClientSession.has_pending_output(s: ClientSession) -> bool {
-    s.outbound.len() > 0 || s.pending_pongs > 0 || !s.deferred_unsubs.is_empty()
+    s.outbound_bytes > 0 || s.pending_pongs > 0 || !s.deferred_unsubs.is_empty()
 }
 
 priv fn check_outbound_space(s: ClientSession, needed: u64) fails { Error } {
-    let cur = s.outbound.len()
+    let cur = s.outbound_bytes
     if needed > s.config.max_outbound_bytes || cur > s.config.max_outbound_bytes - needed {
         fail .OutboundFull { needed: needed, max: s.config.max_outbound_bytes }
     }
@@ -387,7 +400,33 @@ priv fn check_outbound_space(s: ClientSession, needed: u64) fails { Error } {
 
 priv fn push_outbound(mut s: ClientSession, bytes: [u8]) fails { Error } {
     check_outbound_space(s, bytes.len())?
-    s.outbound.push_bytes(bytes)
+    let v = Vec.with_capacity<u8>(bytes.len())
+    for b in bytes {
+        v.push(b)
+    }
+    s.outbound_bytes += v.len()
+    s.outbound.push(OutboundItem { request_sid: .None, bytes: v })
+}
+
+priv fn remove_queued_request_outbound(mut s: ClientSession, sid: u64) -> bool {
+    let found = false
+    let kept: Vec<OutboundItem> = []
+    for item in s.outbound {
+        if !found && item.request_sid == .Some(sid) {
+            if s.outbound_bytes >= item.bytes.len() {
+                s.outbound_bytes -= item.bytes.len()
+            } else {
+                s.outbound_bytes = 0
+            }
+            found = true
+        } else {
+            kept.push(item.clone())
+        }
+    }
+    if found {
+        s.outbound = kept
+    }
+    found
 }
 
 priv fn queue_connect_and_ping(mut s: ClientSession) fails { Error } {
@@ -398,8 +437,11 @@ priv fn queue_connect_and_ping(mut s: ClientSession) fails { Error } {
     let ping_frame = encode_ping()
     let total = conn_frame.len() + ping_frame.len()
     check_outbound_space(s, total)?
-    s.outbound.push_bytes(conn_frame.view_of())
-    s.outbound.push_bytes(ping_frame.view_of())
+    let batch = std.bytes.Bytes.with_capacity(total)
+    batch.push_bytes(conn_frame.view_of())
+    batch.push_bytes(ping_frame.view_of())
+    s.outbound_bytes += total
+    s.outbound.push(OutboundItem { request_sid: .None, bytes: std.bytes.Bytes.into_vec(move batch) })
     s.state = .HandshakeQueued
 }
 
@@ -438,7 +480,8 @@ pub fn ClientSession.mark_tls_established(mut s: ClientSession) fails { Error } 
 /// active subscriptions, pending requests, and retained credentials.
 pub fn ClientSession.close(mut s: ClientSession) {
     s.state = .Closed
-    s.outbound = std.bytes.Bytes.new()
+    s.outbound = []
+    s.outbound_bytes = 0
     s.deferred_unsubs = []
     s.pending_pongs = 0
     s.parser.reset()
@@ -468,7 +511,7 @@ pub fn ClientSession.take_outbound(mut s: ClientSession) -> Vec<u8> {
     if s.state == .Closed {
         return []
     }
-    let cap = s.outbound.len() + s.deferred_unsubs.len() * 28 + s.pending_pongs * 6
+    let cap = s.outbound_bytes + s.deferred_unsubs.len() * 28 + s.pending_pongs * 6
     let out = Vec.with_capacity<u8>(cap)
     if s.pending_pongs > 0 {
         let pong = encode_pong()
@@ -479,10 +522,13 @@ pub fn ClientSession.take_outbound(mut s: ClientSession) -> Vec<u8> {
         }
         s.pending_pongs = 0
     }
-    for b in s.outbound.view_of() {
-        out.push(b)
+    for item in s.outbound {
+        for b in item.bytes {
+            out.push(b)
+        }
     }
-    s.outbound = std.bytes.Bytes.new()
+    s.outbound = []
+    s.outbound_bytes = 0
     if s.next_sid > 1 && s.next_sid - 1 > s.max_dispatched_sid {
         let ingress_watermark = s.parser.total_fed_bytes()
         for sid in (s.max_dispatched_sid + 1)..s.next_sid {
@@ -631,6 +677,13 @@ pub fn ClientSession.unsubscribe(mut s: ClientSession, sid: u64, max_msgs: Optio
         fail .InvalidState("cannot modify request-owned subscription; use cancel_request()")
     }
     let .Some(sub) = s.subs.lookup(sid) else { fail .UnknownSid(sid) }
+    if max_msgs is .Some(limit) {
+        if sub.max_msgs is .Some(prev) {
+            if limit > prev {
+                fail .InvalidState("cannot increase existing subscription max_msgs limit")
+            }
+        }
+    }
     let frame = encode_unsub(sid, max_msgs)?
     push_outbound(mut s, frame.view_of())?
     match max_msgs {
@@ -690,11 +743,17 @@ pub fn ClientSession.request(
     let total_bytes = sub_f.len() + unsub_f.len() + pub_f.len()
     check_outbound_space(s, total_bytes)?
 
+    let batch = std.bytes.Bytes.with_capacity(total_bytes)
+    batch.push_bytes(sub_f.view_of())
+    batch.push_bytes(unsub_f.view_of())
+    batch.push_bytes(pub_f.view_of())
     s.next_sid += 1
     s.next_inbox_seq += 1
-    s.outbound.push_bytes(sub_f.view_of())
-    s.outbound.push_bytes(unsub_f.view_of())
-    s.outbound.push_bytes(pub_f.view_of())
+    s.outbound_bytes += total_bytes
+    s.outbound.push(OutboundItem {
+        request_sid: .Some(sid)
+        bytes: std.bytes.Bytes.into_vec(move batch)
+    })
     s.subs.insert(sid, Subscription {
         sid: sid
         subject: inbox.clone()
@@ -711,8 +770,10 @@ pub fn ClientSession.request(
     RequestHandle { sid: sid, inbox: inbox }
 }
 
-/// Cancel an in-flight request by handle, cleaning up local tracking and queuing immediate `UNSUB`
-/// (or deferring it to priority flush on the next `take_outbound()` if the outbound buffer is full).
+/// Cancel an in-flight request by handle, cleaning up local tracking.
+/// If the request has not yet been drained via `take_outbound()`, its queued `SUB`/`UNSUB`/`PUB`
+/// batch is removed directly so it never executes remotely; otherwise an immediate `UNSUB` is queued
+/// (or deferred to priority flush on the next `take_outbound()` if the outbound buffer is full).
 pub fn ClientSession.cancel_request(mut s: ClientSession, handle: RequestHandle) fails { Error } {
     let .Some(req) = s.pending_requests.lookup(handle.sid) else {
         fail .UnknownSid(handle.sid)
@@ -722,7 +783,8 @@ pub fn ClientSession.cancel_request(mut s: ClientSession, handle: RequestHandle)
     }
     s.pending_requests.remove(handle.sid)
     s.subs.remove(handle.sid)
-    if s.state == .Connected {
+    let was_queued = remove_queued_request_outbound(mut s, handle.sid)
+    if !was_queued && s.state == .Connected && !s.eof_received {
         let frame = encode_unsub(handle.sid, .None)?
         let pushed = try { push_outbound(mut s, frame.view_of())? }
         if pushed is .Err(_) {
@@ -732,8 +794,9 @@ pub fn ClientSession.cancel_request(mut s: ClientSession, handle: RequestHandle)
 }
 
 /// Expire all pending requests whose `deadline_ms <= now_ms` (sans-I/O caller-driven clock).
-/// Guarantees server-side `UNSUB` cleanup: queues `UNSUB` immediately when outbound capacity permits,
-/// or records the SID in `deferred_unsubs` for priority emission on the next `take_outbound()`.
+/// Undrained requests are excised from the outbound queue before transmission; dispatched requests
+/// queue `UNSUB` immediately when outbound capacity permits, or record the SID in `deferred_unsubs`
+/// for priority emission on the next `take_outbound()`.
 pub fn ClientSession.expire_requests(mut s: ClientSession, now_ms: u64) -> Vec<RequestHandle> {
     let expired: Vec<RequestHandle> = []
     for sid in s.pending_requests.keys() {
@@ -748,7 +811,8 @@ pub fn ClientSession.expire_requests(mut s: ClientSession, now_ms: u64) -> Vec<R
     for h in expired {
         s.pending_requests.remove(h.sid)
         s.subs.remove(h.sid)
-        if s.state == .Connected {
+        let was_queued = remove_queued_request_outbound(mut s, h.sid)
+        if !was_queued && s.state == .Connected && !s.eof_received {
             let unsub_res = try {
                 let frame = encode_unsub(h.sid, .None)?
                 push_outbound(mut s, frame.view_of())?
@@ -788,7 +852,7 @@ priv fn negotiate_initial_info(mut s: ClientSession, info: ServerInfo) fails { E
 
 priv fn apply_async_info(mut s: ClientSession, patch: ServerInfoPatch) -> ServerInfo fails { Error } {
     // Reject newly asserted TLS requirement on a plaintext connection.
-    if patch.tls_required == .Some(true) && !s.transport_is_tls {
+    if (patch.tls_required == .Some(true) || patch.tls_verify == .Some(true)) && !s.transport_is_tls {
         fail .TlsRequired
     }
     if patch.max_payload is .Some(mp) {
@@ -912,7 +976,7 @@ pub fn ClientSession.next_event(mut s: ClientSession) -> PollResult fails { Erro
                         }
                     }
                     let creds_need_tls = s.opts.has_credentials() && !s.config.allow_plaintext_credentials
-                    let needs_tls = info.tls_required || s.opts.tls_required || creds_need_tls
+                    let needs_tls = info.tls_required || info.tls_verify || s.opts.tls_required || creds_need_tls
                     if needs_tls && !s.transport_is_tls {
                         if s.parser.unread_bytes() > 0 {
                             s.close()

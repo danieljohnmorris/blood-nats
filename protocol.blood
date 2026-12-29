@@ -303,6 +303,11 @@ pub fn encode_unsub(sid: u64, max_msgs: Option<u64>) -> std.bytes.Bytes fails { 
     if sid == 0 {
         fail .InvalidConfig("sid must be >= 1")
     }
+    if max_msgs is .Some(m) {
+        if m > std.i64.MAX.to_u64() {
+            fail .InvalidConfig("UNSUB max_msgs exceeds i64.MAX")
+        }
+    }
     let extra: u64 = match max_msgs {
         .Some(m) => 1 + decimal_len(m)
         .None => 0
