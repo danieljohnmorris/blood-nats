@@ -4,6 +4,7 @@ Pure-Blood, zero-capability (`caps: []`), zero-FFI sans-I/O **NATS Core & JetStr
 
 [![CI](https://github.com/danieljohnmorris/blood-nats/actions/workflows/ci.yml/badge.svg)](https://github.com/danieljohnmorris/blood-nats/actions/workflows/ci.yml)
 [![blood.so](https://img.shields.io/badge/blood.so-listed-dc1f3a)](https://blood.so/project/danieljohnmorris--blood-nats/?utm_source=github&utm_medium=badge)
+[![BloodPkg](https://bloodpkg.org/badge/danieljohnmorris/blood-nats.svg)](https://bloodpkg.org/pkg/danieljohnmorris/blood-nats/)
 
 ## Features
 
