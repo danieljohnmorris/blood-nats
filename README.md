@@ -3,7 +3,12 @@
 Pure-Blood, zero-capability (`caps: []`), zero-FFI sans-I/O **NATS Core & JetStream** wire protocol engine for [Blood](https://blood-lang.org) `v0.0.26`.
 
 [![CI](https://github.com/danieljohnmorris/blood-nats/actions/workflows/ci.yml/badge.svg)](https://github.com/danieljohnmorris/blood-nats/actions/workflows/ci.yml)
+[![Docs](https://img.shields.io/badge/docs-blood--nats-dc1f3a)](https://danieljohnmorris.github.io/blood-nats/)
+[![Version](https://img.shields.io/badge/version-v0.1.2-222)](https://github.com/danieljohnmorris/blood-nats/releases/tag/v0.1.2)
+[![Capabilities](https://img.shields.io/badge/caps-none%20(%5B%5D)-brightgreen)](./package.blood)
 [![blood.so](https://img.shields.io/badge/blood.so-listed-dc1f3a)](https://blood.so/project/danieljohnmorris--blood-nats/?utm_source=github&utm_medium=badge)
+
+- **Documentation (v0.1.2):** [danieljohnmorris.github.io/blood-nats/](https://danieljohnmorris.github.io/blood-nats/)
 
 ## Features
 
